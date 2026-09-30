@@ -128,6 +128,27 @@ function polygonBounds(polygon: Point2[]): { minX: number; minY: number; maxX: n
   return { minX, minY, maxX, maxY };
 }
 
+/** Pull a wall-sitting exit sample into its room so the Gaussian isn't
+ *  almost entirely clipped away (clipPath is the room polygon; IFC exit
+ *  points sit on the exterior edge). */
+function insetTowardRegion(
+  point: Point2,
+  spaceId: string | null | undefined,
+  regions: NavmeshRegion[],
+  inset: number,
+): Point2 {
+  if (!spaceId || inset <= 0) return point;
+  const region = regions.find((r) => r.spaceId === spaceId);
+  if (!region) return point;
+  const c = polygonCentroid(region.polygon);
+  const dx = c.x - point.x;
+  const dy = c.y - point.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return point;
+  const t = Math.min(inset, len * 0.4);
+  return { x: point.x + (dx / len) * t, y: point.y + (dy / len) * t };
+}
+
 function polygonCentroid(polygon: Point2[]): Point2 {
   let x = 0;
   let y = 0;
@@ -403,7 +424,7 @@ export type FloorplanSvgLayersProps = {
   isExitRoute: boolean;
   blockedPortalIds: ReadonlySet<string>;
   blockedSpaceIds: ReadonlySet<string>;
-  /** Evacuation-bottleneck overlay. When set, room fills and stairNodes (stairs aren't part of storeyNavmesh.portals at all) render via the continuous heatmap texture — see evacuationHeatTexture. Portal/stair markers themselves always keep their plain kind color/size. Null/omitted leaves the normal navmesh look with no heatmap. */
+  /** Door/stair traffic overlay. When set, portalLoad paints as a heatmap around those points (clipped to rooms). Portal/stair markers keep their kind color. Null/omitted is the normal navmesh look. */
   evacuationLoad?: EvacuationLoadResult | null;
   doorsByGlobalId: Map<string, DoorPortal>;
   palette: FloorplanPalette;
@@ -482,40 +503,32 @@ function FloorplanSvgLayersImpl({
   const unreachableSpaceIds = evacuationLoad?.unreachableSpaceIds ?? null;
   const unreachableSet = unreachableSpaceIds ? new Set(unreachableSpaceIds) : null;
 
-  // Continuous heatmap texture, combining two distinct signals into one
-  // field instead of showing the second (door/stair traffic) as separate
-  // glowing dot markers on top:
-  //  - room samples (centroid + vertices, so the blob roughly follows each
-  //    room's real footprint instead of reading as one circle per room) at
-  //    that room's own distance-to-exit heat (unreachable = hottest);
-  //  - a sample at every portal/stair point, at that node's own share of
-  //    evacuation traffic — so a heavily-congested door reads as a dark red
-  //    hot pocket bleeding into its surrounding room, "the high-traffic
-  //    road", the same way a WiFi survey heatmap shows a dead zone as a
-  //    patch of the field rather than a separate marker glued on top.
-  // Each signal is normalized against its own max independently (a busy
-  // door can hit full intensity even in a building where no room happens to
-  // be far from an exit, and vice versa) — see evacuation-heat-texture.ts
-  // for the render technique and why a flat per-polygon fill doesn't read
-  // as a real heatmap. Recomputed only when the load data, the regions, or
-  // the theme (via `palette`, itself a function of theme) actually change,
-  // not on every pan/zoom-only re-render.
+  // Heatmap is door/stair congestion only (`portalLoad`), not room
+  // distance-to-exit — mixing those on one scale made far-room corners
+  // look like chokepoints. Unreachable rooms stay a dashed hazard outline
+  // (same as excluded spaces); hover still shows metres to the nearest exit.
+  // Blob radius is sized from typical room span so a busy door reads as a
+  // pocket in the rooms it serves. Exterior exits sit on the wall, so samples
+  // are nudged inside and the clip includes a halo at the door. Recomputed
+  // when load/regions/theme change, not on pan/zoom.
   const evacuationHeatTexture = useMemo(() => {
     if (!storeyNavmesh || !evacuationLoad) return null;
-    const distMap = evacuationLoad.regionDistanceToExit;
-    const unreachableIds = evacuationLoad.unreachableSpaceIds;
     const loadMap = evacuationLoad.portalLoad;
-    const hasRoomData = !!(distMap && distMap.size) || !!(unreachableIds && unreachableIds.length);
-    const hasTrafficData = !!(loadMap && loadMap.size);
-    if (!hasRoomData && !hasTrafficData) return null;
+    if (!loadMap?.size) return null;
 
-    let maxDist = 0;
-    if (distMap) for (const v of distMap.values()) if (v > maxDist) maxDist = v;
-    const unreachable = unreachableIds ? new Set(unreachableIds) : null;
     let maxLoad = 0;
-    if (loadMap) for (const v of loadMap.values()) if (v > maxLoad) maxLoad = v;
+    for (const v of loadMap.values()) if (v > maxLoad) maxLoad = v;
+    if (maxLoad <= 0) return null;
+
+    const roomSpans = storeyNavmesh.regions
+      .map((r) => Math.sqrt(polygonAreaForBlobSizing(r.polygon)))
+      .filter((s) => s > 0)
+      .sort((a, b) => a - b);
+    const medianRoomSpan = roomSpans.length ? roomSpans[Math.floor(roomSpans.length / 2)]! : 4;
+    const blobRadius = Math.max(1.5, Math.min(medianRoomSpan * 0.4, 8));
 
     const samples: HeatSample[] = [];
+    const clipHalos: { x: number; y: number; r: number }[] = [];
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -528,43 +541,27 @@ function FloorplanSvgLayersImpl({
       if (y > maxY) maxY = y;
     };
 
-    for (const r of storeyNavmesh.regions) {
-      const isUnreachable = unreachable?.has(r.spaceId) ?? false;
-      const distance = distMap?.get(r.spaceId);
-      if (!isUnreachable && distance == null) continue;
-      const value = isUnreachable ? 1 : maxDist > 0 ? distance! / maxDist : 0;
-      for (const p of [polygonCentroid(r.polygon), ...r.polygon]) addSample(p.x, p.y, value);
+    for (const p of storeyNavmesh.portals) {
+      const load = loadMap.get(p.id) ?? 0;
+      if (load <= 0) continue;
+      clipHalos.push({ x: p.point.x, y: p.point.y, r: blobRadius });
+      const sample = p.spaceB
+        ? p.point
+        : insetTowardRegion(p.point, p.spaceA, storeyNavmesh.regions, blobRadius * 0.75);
+      addSample(sample.x, sample.y, load / maxLoad);
     }
-    if (maxLoad > 0) {
-      for (const p of storeyNavmesh.portals) {
-        const load = loadMap?.get(p.id) ?? 0;
-        if (load > 0) addSample(p.point.x, p.point.y, load / maxLoad);
-      }
-      for (const s of evacuationLoad.stairNodes) {
-        const load = loadMap?.get(s.id) ?? 0;
-        if (load > 0) addSample(s.point.x, s.point.y, load / maxLoad);
-      }
+    for (const s of evacuationLoad.stairNodes) {
+      const load = loadMap.get(s.id) ?? 0;
+      if (load <= 0) continue;
+      clipHalos.push({ x: s.point.x, y: s.point.y, r: blobRadius });
+      addSample(s.point.x, s.point.y, load / maxLoad);
     }
     if (samples.length === 0 || !Number.isFinite(minX)) return null;
 
-    const bounds = { minX, minY, maxX, maxY };
-    // Blob radius sized off a *typical room's* footprint (median sqrt-area
-    // across this storey's regions), not the overall bounding-box span —
-    // a long, thin building (a 100m corridor wing 5m wide, say) has a huge
-    // span but the same small rooms as any other building, and sizing off
-    // span alone would give a blob more than double the corridor's own
-    // width, blurring away every room-to-room distinction along its length
-    // instead of just smoothing within/between adjacent rooms. Clamped so
-    // one huge open room (a warehouse floor) doesn't blow the radius out
-    // either.
-    const roomSpans = storeyNavmesh.regions
-      .map((r) => Math.sqrt(polygonAreaForBlobSizing(r.polygon)))
-      .filter((s) => s > 0)
-      .sort((a, b) => a - b);
-    const medianRoomSpan = roomSpans.length ? roomSpans[Math.floor(roomSpans.length / 2)]! : 4;
-    const blobRadius = Math.max(1.5, Math.min(medianRoomSpan * 0.4, 8));
+    const pad = blobRadius * 3;
+    const bounds = { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
     const dataUrl = renderEvacuationHeatTextureDataUrl(samples, bounds, { blobRadius });
-    return dataUrl ? { dataUrl, bounds } : null;
+    return dataUrl ? { dataUrl, bounds, clipHalos } : null;
   }, [storeyNavmesh, evacuationLoad, palette]);
 
   return (
@@ -743,6 +740,9 @@ function FloorplanSvgLayersImpl({
                   {storeyNavmesh?.regions.map((r: NavmeshRegion) => (
                     <path key={r.spaceId} d={spacePathD(r.polygon, r.holes)} fillRule="evenodd" />
                   ))}
+                  {evacuationHeatTexture.clipHalos.map((h, i) => (
+                    <circle key={`halo:${i}`} cx={h.x} cy={h.y} r={h.r} />
+                  ))}
                 </clipPath>
               </defs>
               <image
@@ -766,10 +766,8 @@ function FloorplanSvgLayersImpl({
             // heatmap, which is exactly the look this replaced. This path
             // is now just outline + label + hit-target, with a faint wash
             // only when there's no heat data to show (normal navmesh view).
-            // Unreachable still gets its own dashed hazard stroke, since
-            // the texture treats "unreachable" and "worst reachable" as the
-            // same top-of-scale color — the stroke is what actually tells
-            // them apart, same convention this file uses for excluded spaces.
+            // Unreachable still gets a dashed hazard stroke — the texture
+            // no longer paints those rooms as "hottest".
             const isUnreachable = unreachableSet?.has(r.spaceId) ?? false;
             const distance = regionDistanceToExit?.get(r.spaceId);
             const title = blocked

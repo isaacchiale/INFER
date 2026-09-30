@@ -2004,14 +2004,14 @@ export function FloorplanViewer({ className }: { className?: string }) {
                                 className="inline-block size-2 shrink-0 rounded-full"
                                 style={{ background: evacuationHeatColor(0.1) }}
                               />
-                              Low evacuation load
+                              Low door/stair traffic
                             </div>
                             <div className="flex items-center gap-1.5 text-foreground">
                               <span
                                 className="inline-block size-3 shrink-0 rounded-full"
                                 style={{ background: evacuationHeatColor(1) }}
                               />
-                              High evacuation load
+                              High door/stair traffic
                             </div>
                             {evacuationLoad && evacuationLoad.stairNodes.length > 0 ? (
                               <div className="flex items-center gap-1.5 text-foreground">
