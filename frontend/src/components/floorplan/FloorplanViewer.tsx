@@ -294,6 +294,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
     selectedElementIds,
     focusedElementId,
     setFocusedElementId,
+    setSelectedElementIds,
     selectElement,
     setIngestOpen,
     // Shared with InferModelViewport for evacuation-load markers only —
@@ -899,6 +900,8 @@ export function FloorplanViewer({ className }: { className?: string }) {
 
   type BottleneckEntry = {
     id: string;
+    /** Graph / plan selection id (`portal:…` / `stair:…` / `lift:…`). */
+    selectId: string;
     storeyId: string;
     storeyName: string;
     kind: "exit" | "door" | "space" | "stair" | "lift";
@@ -950,6 +953,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
         const fallback = `${isLift ? "Lift" : "Stair"} ${linkId.split(":")[1]?.slice(0, 8) ?? ""}`;
         entries.push({
           id,
+          selectId: linkId,
           storeyId,
           storeyName: storeyNameById.get(storeyId) ?? storeyId,
           kind: isLift ? "lift" : "stair",
@@ -964,6 +968,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
         const fallback = info.kind === "exit" ? "Exit" : info.kind === "door" ? "Door" : "Passage";
         entries.push({
           id,
+          selectId: `portal:${id}`,
           storeyId: info.storeyId,
           storeyName: storeyNameById.get(info.storeyId) ?? info.storeyId,
           kind: info.kind,
@@ -1905,7 +1910,68 @@ export function FloorplanViewer({ className }: { className?: string }) {
               </div>
             )}
 
-            <div className="pointer-events-none absolute bottom-2 left-2 right-2 z-20 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/80 bg-background/90 px-2 py-1.5 text-[11px] text-muted-foreground backdrop-blur-sm">
+            <div className="pointer-events-none absolute bottom-2 left-2 right-2 z-20 flex flex-col items-stretch gap-2">
+            {showEvacuationLoad && worstBottlenecks.length > 0 ? (
+              <div className="flex justify-end">
+              <div
+                className={cn(
+                  GLASS,
+                  "pointer-events-auto w-56 overflow-hidden text-[11px]",
+                )}
+              >
+                <div
+                  className="flex items-center gap-1.5 border-b border-border/80 px-2.5 py-1.5 font-medium text-foreground"
+                  title="Estimated occupants whose shortest route to an exit passes through each door or stair — area-weighted (assumes ~10 m² per occupant), not a formal fire-egress calculation"
+                >
+                  <Flame className="size-3 text-muted-foreground" aria-hidden />
+                  Worst bottlenecks
+                  <span className="ml-auto text-[10px] font-normal text-muted-foreground">est. occ.</span>
+                </div>
+                <ol className="max-h-64 overflow-y-auto py-1">
+                  {worstBottlenecks.map((entry, i) => (
+                    <li key={entry.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          selectViewedStorey(entry.storeyId);
+                          setSelectedElementIds([entry.selectId]);
+                          setFocusedElementId(entry.selectId);
+                          setViewerFocusRequest({ point: entry.point, storeyId: entry.storeyId });
+                        }}
+                        className={cn(
+                          "flex w-full items-center gap-2 px-2.5 py-1 text-left transition-colors hover:bg-muted",
+                          selectedElementIds.includes(entry.selectId)
+                            ? "bg-muted"
+                            : entry.storeyId === displayStoreyId
+                              ? "bg-muted/50"
+                              : "",
+                        )}
+                        title={`${entry.label} — ${entry.storeyName} — ~${Math.round(entry.load)} occupants estimated`}
+                      >
+                        <span className="w-3.5 shrink-0 text-right text-muted-foreground">{i + 1}</span>
+                        <span
+                          className="size-2.5 shrink-0 rounded-full"
+                          style={{
+                            background: evacuationHeatColor(
+                              worstBottlenecks[0] ? entry.load / worstBottlenecks[0].load : 0,
+                            ),
+                          }}
+                        />
+                        <span className="min-w-0 flex-1 truncate text-foreground">{entry.label}</span>
+                        <span className="shrink-0 truncate text-[10px] text-muted-foreground">
+                          {entry.storeyName}
+                        </span>
+                        <span className="shrink-0 tabular-nums font-medium text-foreground">
+                          {Math.round(entry.load)} occ.
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+              </div>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/80 bg-background/90 px-2 py-1.5 text-[11px] text-muted-foreground backdrop-blur-sm">
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button
@@ -2167,62 +2233,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
                 </span>
               ) : null}
             </div>
-
-            {showEvacuationLoad && worstBottlenecks.length > 0 ? (
-              <div
-                className={cn(
-                  GLASS,
-                  "pointer-events-auto absolute right-2 top-2 z-20 w-56 overflow-hidden text-[11px]",
-                )}
-              >
-                <div
-                  className="flex items-center gap-1.5 border-b border-border/80 px-2.5 py-1.5 font-medium text-foreground"
-                  title="Estimated occupants whose shortest route to an exit passes through each door or stair — area-weighted (assumes ~10 m² per occupant), not a formal fire-egress calculation"
-                >
-                  <Flame className="size-3 text-muted-foreground" aria-hidden />
-                  Worst bottlenecks
-                  <span className="ml-auto text-[10px] font-normal text-muted-foreground">est. occ.</span>
-                </div>
-                <ol className="max-h-64 overflow-y-auto py-1">
-                  {worstBottlenecks.map((entry, i) => (
-                    <li key={entry.id}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          selectViewedStorey(entry.storeyId);
-                          // Fly the 3D camera there too — the whole point of
-                          // a ranked list is to jump straight to the worst
-                          // spot, not just switch which 2D plan is showing.
-                          setViewerFocusRequest({ point: entry.point, storeyId: entry.storeyId });
-                        }}
-                        className={cn(
-                          "flex w-full items-center gap-2 px-2.5 py-1 text-left transition-colors hover:bg-muted",
-                          entry.storeyId === displayStoreyId ? "bg-muted/50" : "",
-                        )}
-                        title={`${entry.label} — ${entry.storeyName} — ~${Math.round(entry.load)} occupants estimated`}
-                      >
-                        <span className="w-3.5 shrink-0 text-right text-muted-foreground">{i + 1}</span>
-                        <span
-                          className="size-2.5 shrink-0 rounded-full"
-                          style={{
-                            background: evacuationHeatColor(
-                              worstBottlenecks[0] ? entry.load / worstBottlenecks[0].load : 0,
-                            ),
-                          }}
-                        />
-                        <span className="min-w-0 flex-1 truncate text-foreground">{entry.label}</span>
-                        <span className="shrink-0 truncate text-[10px] text-muted-foreground">
-                          {entry.storeyName}
-                        </span>
-                        <span className="shrink-0 tabular-nums font-medium text-foreground">
-                          {Math.round(entry.load)} occ.
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            ) : null}
+            </div>
           </>
         )}
       </div>

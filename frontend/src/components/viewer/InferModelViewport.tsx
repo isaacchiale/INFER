@@ -629,16 +629,23 @@ function InferModelViewportImpl({
     viewerCoordInverse,
   ]);
 
-  // Evacuation-load markers (building-wide) — independent of geometryMode,
-  // same elevation-lift approach as the navmesh effect above, but bounded by
-  // the markers' own plan extent since there's no region polygon here to
-  // derive it from. Phase 1: only forwards lifted points; setEvacuationMarkers
-  // itself doesn't render anything yet (see its doc comment).
+  // Evacuation-load markers — same elevation-lift as the navmesh overlay.
+  // When a storey is isolated, only that floor's hotspots (navmesh overlay
+  // already builds one storey; sprites ignored clip planes so we filter here).
   useEffect(() => {
     const runtime = runtimeRef.current;
     if (!engineReady || !runtime) return;
 
     if (!showEvacuationLoad || !evacuationLoadMarkers?.length || !footprintsDocument) {
+      runtime.setEvacuationMarkers(null);
+      return;
+    }
+
+    const visibleMarkers =
+      viewerStoreyId === "all"
+        ? evacuationLoadMarkers
+        : evacuationLoadMarkers.filter((m) => m.storeyId === viewerStoreyId);
+    if (!visibleMarkers.length) {
       runtime.setEvacuationMarkers(null);
       return;
     }
@@ -666,7 +673,7 @@ function InferModelViewportImpl({
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    for (const m of evacuationLoadMarkers) {
+    for (const m of visibleMarkers) {
       minX = Math.min(minX, m.point.x);
       minY = Math.min(minY, m.point.y);
       maxX = Math.max(maxX, m.point.x);
@@ -693,7 +700,7 @@ function InferModelViewportImpl({
     };
 
     const markers3D: EvacuationLoadMarker3D[] = [];
-    for (const m of evacuationLoadMarkers) {
+    for (const m of visibleMarkers) {
       const elevation = storeyElevationByGlobalId.get(m.storeyId) ?? 0;
       const point = liftPlanPolylineToThree([m.point], elevation, liftOpts)[0];
       if (!point) continue;
@@ -704,6 +711,7 @@ function InferModelViewportImpl({
     engineReady,
     showEvacuationLoad,
     evacuationLoadMarkers,
+    viewerStoreyId,
     footprintsDocument,
     viewerModelBounds,
     viewerCoordInverse,
