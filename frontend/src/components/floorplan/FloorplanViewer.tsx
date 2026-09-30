@@ -108,6 +108,7 @@ const DEFAULT_PLAN_LAYERS: Record<PlanLayer, boolean> = {
   stairs: true,
   furniture: true,
   route: true,
+  labels: true,
 };
 
 /** Google-Maps-style facing cone in plan metres (Y-up world, no SVG rotate). */
@@ -281,6 +282,10 @@ export function FloorplanViewer({ className }: { className?: string }) {
     setViewerFocusRequest,
     excludedNodeIds,
     excludedEdgeIds,
+    blockedPortalIds,
+    setBlockedPortalIds,
+    blockedSpaceIds,
+    setBlockedSpaceIds,
   } = useModelData();
   const {
     activeStoreyId,
@@ -367,10 +372,6 @@ export function FloorplanViewer({ className }: { className?: string }) {
     navmeshPathNote,
     isExitRoute,
     setIsExitRoute,
-    blockedPortalIds,
-    setBlockedPortalIds,
-    blockedSpaceIds,
-    setBlockedSpaceIds,
     allStoreyNavmeshes,
     clearNavmeshRoute,
     navmeshBusy,
@@ -382,6 +383,10 @@ export function FloorplanViewer({ className }: { className?: string }) {
     excludedEdgeIds,
     navmeshRoute,
     setNavmeshRoute,
+    blockedPortalIds,
+    setBlockedPortalIds,
+    blockedSpaceIds,
+    setBlockedSpaceIds,
   });
 
   const storeys = useMemo(() => {
@@ -1475,7 +1480,14 @@ export function FloorplanViewer({ className }: { className?: string }) {
           pendingHazardSelectRef.current = { kind: "portal", id: portal.id, timer };
           return;
         }
-        // Stair hulls are IFC-tab only (Legend → Stair). Navmesh never draws them.
+        if (pick.showStairs) {
+          const stair = stairAtWorldPoint(world, pick.footprints, pick.storeyId);
+          if (stair) {
+            clearPendingHazardSelect();
+            selectElementRef.current(`stair:${stair.global_id}`);
+            return;
+          }
+        }
         const region = regionAtPoint(pick.mesh, world);
         if (!region) {
           clearPendingHazardSelect();
@@ -2036,6 +2048,13 @@ export function FloorplanViewer({ className }: { className?: string }) {
                               <span className="inline-block size-2.5 border bg-furniture-fill border-furniture-stroke" />
                             ),
                           },
+                          {
+                            key: "labels" as const,
+                            label: "Names",
+                            swatch: (
+                              <span className="text-[10px] font-medium leading-none text-foreground">A</span>
+                            ),
+                          },
                         ] as const)
                       : ([
                           {
@@ -2048,6 +2067,20 @@ export function FloorplanViewer({ className }: { className?: string }) {
                             label: "Furniture",
                             swatch: (
                               <span className="inline-block size-2.5 border bg-furniture-fill border-furniture-stroke" />
+                            ),
+                          },
+                          {
+                            key: "stairs" as const,
+                            label: "Stair",
+                            swatch: (
+                              <span className="inline-block h-0.5 w-4 border-t-2 border-dashed border-stair-glyph" />
+                            ),
+                          },
+                          {
+                            key: "labels" as const,
+                            label: "Names",
+                            swatch: (
+                              <span className="text-[10px] font-medium leading-none text-foreground">A</span>
                             ),
                           },
                         ] as const)
@@ -2091,6 +2124,18 @@ export function FloorplanViewer({ className }: { className?: string }) {
                   </span>
                 ) : null}
               </span>
+
+              {selectedElementIds.length > 0 ? (
+                <button
+                  type="button"
+                  className="pointer-events-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-foreground transition-colors hover:bg-muted"
+                  title="Clear all selected rooms, doors, and stairs"
+                  onClick={() => selectElement(null)}
+                >
+                  <span className="inline-block size-2 rounded-full bg-selection" />
+                  {selectedElementIds.length} selected · clear
+                </button>
+              ) : null}
 
               {planDisplayMode === "navmesh" &&
               (blockedPortalIds.size > 0 || blockedSpaceIds.size > 0) ? (

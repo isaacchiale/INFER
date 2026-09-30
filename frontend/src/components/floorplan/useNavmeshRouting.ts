@@ -26,7 +26,7 @@ import type { NavmeshRoute } from "@/state/infer-store";
  * model switch. Doesn't touch the DOM or pointer events ? FloorplanViewer
  * still owns placing pins (it needs the SVG?world mapping and the
  * storey-scoped mesh to hit-test against) and calls back into
- * `setIsExitRoute`/`setBlockedPortalIds`/the shared `setNavmeshRoute`
+ * `setIsExitRoute`/store `setBlockedPortalIds`/the shared `setNavmeshRoute`
  * returned/passed here.
  *
  * Meshes build in a Web Worker on model load, then each storey's walkability
@@ -43,6 +43,10 @@ export function useNavmeshRouting({
   excludedEdgeIds,
   navmeshRoute,
   setNavmeshRoute,
+  blockedPortalIds,
+  setBlockedPortalIds,
+  blockedSpaceIds,
+  setBlockedSpaceIds,
 }: {
   footprintsId: string | null;
   footprintsDocument: FootprintsDocument | null;
@@ -51,14 +55,14 @@ export function useNavmeshRouting({
   excludedEdgeIds: ReadonlySet<string>;
   navmeshRoute: NavmeshRoute | null;
   setNavmeshRoute: (route: NavmeshRoute | null) => void;
+  blockedPortalIds: ReadonlySet<string>;
+  setBlockedPortalIds: (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => void;
+  blockedSpaceIds: ReadonlySet<string>;
+  setBlockedSpaceIds: (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => void;
 }) {
   const [navmeshPathNote, setNavmeshPathNote] = useState<string | null>(null);
   /** True when the current navmeshRoute came from exit mode (label + recompute differ). */
   const [isExitRoute, setIsExitRoute] = useState(false);
-  /** Hazard/what-if: portals excluded from routing without removing them from the graph. */
-  const [blockedPortalIds, setBlockedPortalIds] = useState<Set<string>>(() => new Set());
-  /** What-if: spaces treated as closed without removing them from the mesh. */
-  const [blockedSpaceIds, setBlockedSpaceIds] = useState<Set<string>>(() => new Set());
   /** Mesh or grid build in flight ? drives the floorplan "Recalculating navmesh?" label. */
   const [navmeshBusy, setNavmeshBusy] = useState(false);
 

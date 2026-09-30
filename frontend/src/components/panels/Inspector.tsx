@@ -448,6 +448,27 @@ function itemExcluded(
   return excludedEdgeIds.has(item.portalId);
 }
 
+function itemBlocked(
+  item: SelectableItem,
+  blockedPortalIds: ReadonlySet<string>,
+  blockedSpaceIds: ReadonlySet<string>,
+): boolean {
+  if (item.kind === "space") {
+    const nodeId = item.rawId.startsWith("space:") ? item.rawId : `space:${item.globalId}`;
+    return blockedSpaceIds.has(nodeId);
+  }
+  if (item.kind === "portal") return blockedPortalIds.has(item.portalId);
+  return blockedPortalIds.has(item.rawId);
+}
+
+/** Live stays listed when the entity is only session-blocked (still in the model). */
+function routingStatusLabel(removed: boolean, blocked: boolean): string {
+  if (removed && blocked) return "Removed · Blocked";
+  if (removed) return "Removed";
+  if (blocked) return "Live · Blocked";
+  return "Live";
+}
+
 function DetailNameList({ names }: { names: string[] }) {
   if (!names.length) {
     return <span className="text-muted-foreground">None linked</span>;
@@ -486,6 +507,8 @@ export function Inspector() {
     toggleExcludedNode,
     toggleExcludedEdge,
     replaceExcluded,
+    blockedPortalIds,
+    blockedSpaceIds,
   } = useModelData();
   const {
     selectedElementIds,
@@ -1073,6 +1096,7 @@ export function Inspector() {
             const open = expandedId === item.rawId;
             const focused = focusedElementId === item.rawId;
             const removed = itemExcluded(item, excludedNodeIds, excludedEdgeIds);
+            const blocked = itemBlocked(item, blockedPortalIds, blockedSpaceIds);
             return (
               <li
                 key={item.rawId}
@@ -1107,6 +1131,9 @@ export function Inspector() {
                         {removed ? (
                           <span className="shrink-0 text-[10px] text-destructive">Removed</span>
                         ) : null}
+                        {blocked ? (
+                          <span className="shrink-0 text-[10px] text-muted-foreground">Blocked</span>
+                        ) : null}
                       </span>
                       <span className="block truncate text-[11px] text-muted-foreground">
                         {itemRowSubtitle(item, footprintsDocument, entitiesExtract)}
@@ -1133,7 +1160,7 @@ export function Inspector() {
                       </div>
                       <div className="min-w-0">
                         <dt className="text-muted-foreground">Routing</dt>
-                        <dd className="text-foreground">{removed ? "Removed" : "Live"}</dd>
+                        <dd className="text-foreground">{routingStatusLabel(removed, blocked)}</dd>
                       </div>
                       {item.kind === "portal" ? (
                         <div className="min-w-0">

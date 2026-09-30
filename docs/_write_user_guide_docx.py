@@ -148,8 +148,13 @@ def main() -> None:
 
     flush_table()
     flush_code()
-    doc.save(DOC_PATH)
-    print(f"Wrote {DOC_PATH}")
+    try:
+        doc.save(DOC_PATH)
+        print(f"Wrote {DOC_PATH}")
+    except PermissionError:
+        fallback = DOC_PATH.with_name("INFER-user-guide-updated.docx")
+        doc.save(fallback)
+        print(f"Locked {DOC_PATH.name}; wrote {fallback}")
 
 
 if __name__ == "__main__":

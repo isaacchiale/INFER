@@ -1,14 +1,21 @@
 # INFER user guide
 
-**Slides:** [INFER-user-guide.pptx](INFER-user-guide.pptx) (figures under [slides/assets](slides/assets)).
+**Word:** [INFER-user-guide.docx](INFER-user-guide.docx) · **Slides:** [INFER-user-guide.pptx](INFER-user-guide.pptx) (figures under [slides/assets](slides/assets)).
 
 **Intelligent Navigation and Facility Environment Reasoning**
 
-This guide is for people using the INFER workspace: opening a building, reading the 3D / plan / graph, asking for a walkable route, running a what-if, and sharing that route. It describes the **current internship proof-of-concept**, not a finished product.
+This guide is for people using the INFER workspace. It describes the **current internship proof-of-concept**, not a finished product.
 
 INFER turns a static building file (IFC or IndoorGML) into something you can **route through**: rooms, doors, stairs, lifts, furniture obstacles, and exits. It does **not** change the original BIM file. Anything the software *guesses* (for example an extra door–room link) stays labelled as inferred.
 
-Everyday routing runs on a **per-storey walkability grid** (navmesh), not by clicking nodes on the Graph Viewer. The graph is for understanding connectivity and for **removing** entities from the live model.
+### How to run a demo (this order)
+
+1. **3D Viewer** — walk the BIM. Do **not** ask for a route yet (no blue tube).
+2. **2D Viewer** — floorplan (IFC tab), then Navmesh, then routing (this is when the **3D tube** appears), then evacuation load.
+3. **Graph Viewer** — rooms as a network.
+4. **Control** — find, select, Remove / restore; Routing line shows Live / Removed / Blocked.
+
+Everyday paths are picked on the **Navmesh** tab, not by clicking Graph nodes.
 
 ---
 
@@ -44,19 +51,19 @@ If the page loads but ingest fails, the API is usually not running. Check `http:
 
 ## 2. The workspace
 
-Three panes sit side by side. Open or close them from the pane bar; drag the splits to resize.
+Three panes sit side by side. Open or close them from the pane bar; drag the splits to resize. Closed panes stay mounted (3D and graph keep their engines) so reopening is instant.
 
 | Pane | What it is for |
 | --- | --- |
-| **3D Viewer** | Orbit or fly the BIM. Optional navmesh overlay. Storey clip is independent of the 2D level. |
+| **3D Viewer** | Orbit or fly the BIM. Optional navmesh overlay. Storey clip is independent of the 2D level (IFC models). |
 | **2D Viewer** | One storey at a time: architectural plan (**IFC** tab) or walkable regions (**Navmesh** tab). |
 | **Graph Viewer** | Rooms (and stairs/lifts) as a network. Most door nodes are hidden so the picture is readable. |
+
+**Control** (right) starts **collapsed** after you open a model — a thin strip. Open it last in the demo.
 
 **Reload the page** resets pane sizes to equal thirds and **clears the loaded model from memory**. Derived files remain on disk; you still ingest (or re-select) to populate the UI.
 
 Light / dark theme is the sun/moon control on the top bar.
-
-**Control** is the collapsible tray on the right: search rooms, doors, heals, exits, and stairs by level and name; remove or restore without deleting the file.
 
 ---
 
@@ -67,7 +74,7 @@ Light / dark theme is the sun/moon control on the top bar.
 
 INFER then, in order:
 
-1. Loads IFC for 3D (IndoorGML has no BIM mesh — 3D falls back to extruded footprints).
+1. Loads IFC for 3D (IndoorGML has no BIM mesh — 3D falls back to extruded room footprints).
 2. Uploads the file to the backend.
 3. Extracts spaces, doors, stairs, lifts, exit candidates.
 4. Builds **2D footprints** (room outlines, walls, doors, furniture occupancy).
@@ -75,15 +82,32 @@ INFER then, in order:
 
 A large building can take **one to several minutes**, especially footprints (furniture meshes). Watch the dialog and the top-bar status line.
 
-When it finishes you should see spaces on the floorplan and a toast with space / link counts.
+When it finishes you should see the building in 3D and spaces on the floorplan, plus a toast with space / link counts.
 
 ---
 
-## 4. Floorplan — IFC tab (the drawing)
+## 4. 3D Viewer (look around first)
+
+Stay on this pane before you pick any route pins. There is **no blue tube** until you ask for a path on the 2D Navmesh tab.
+
+Chrome at the top of the pane:
+
+- **IFC / Navmesh** — real BIM mesh, or a simplified portal / walkable overlay. IndoorGML has no IFC mesh; you get extruded footprints instead.
+- **Storey filter** — clip which floors you see in 3D. On **IFC** models this is **independent** of the 2D storey dropdown. On IndoorGML (footprint 3D) picking a storey usually isolates the same floor in both panes.
+- **Orbit** — drag to rotate around the building.
+- **Fly** — WASD to move, Space up, Shift down, hold **Ctrl** to go faster, drag to look. A hint bar lists these keys.
+
+If 3D is still starting, you will see **Starting 3D viewer…**.
+
+A **blue camera disc** will appear on the 2D plan once you open that pane — it tracks this viewpoint (heading cone while you fly).
+
+---
+
+## 5. 2D Viewer — floorplan (IFC tab)
 
 Pick the **storey** from the dropdown. The 2D plan is **one floor at a time**.
 
-**IFC** is the architectural view: rooms, walls, door glyphs (swing/slide when the file provides it), stairs, cream furniture, and a route overlay if you already have a navmesh path.
+**IFC** is the architectural drawing: rooms, walls, door glyphs (swing/slide when the file provides it), stairs, cream furniture.
 
 ### Camera
 
@@ -92,17 +116,13 @@ Pick the **storey** from the dropdown. The 2D plan is **one floor at a time**.
 - **Shift + scroll** — rotate the plan.
 - **Fit** — frame the current storey.
 
-A **camera disc** on the plan tracks the 3D viewpoint when the 3D pane is open (heading cone while you fly).
-
 ### Legend
 
-Toggle layers: spaces, walls, doors, stairs, furniture, route. Turn furniture off if the plan is busy; **routing still treats those shapes as obstacles** when they are in the footprints.
+Toggle layers: spaces, walls, doors, stairs, furniture, route, **Names** (room titles on the plan). Turn furniture off if the plan is busy; **routing still treats those shapes as obstacles** when they are in the footprints.
 
-**Left-click** a room on the IFC tab to select it (same idea as Graph / Control).
+**Left-click** a room or stair on the IFC tab to select it **only if that layer is turned on**. Hidden layers are not pickable. The status bar **N selected · clear** drops the whole selection (IFC and Navmesh) without opening Control.
 
----
-
-## 5. How to read the drawings
+### How to read the drawing
 
 | You see | Meaning |
 | --- | --- |
@@ -111,34 +131,101 @@ Toggle layers: spaces, walls, doors, stairs, furniture, route. Turn furniture of
 | Cream furniture | True occupancy of desks, screens, chairs — **not** a rubber-band box around the cubicle. Chair wells stay empty and walkable. |
 | Amber door glyph | IFC door. |
 | Dashed stair | Stair overlay (plan hull). |
-| Coloured route | Walkable path after smoothing (not the raw grid staircase). |
 | Blue camera disc | Where the 3D camera is looking on this storey. |
 
 Tiny fixtures (clocks, frames) are dropped so they do not clutter routing.
 
 ---
 
-## 6. 3D Viewer
+## 6. 2D Viewer — Navmesh tab
 
-- **Orbit** — drag to rotate around the building.
-- **Fly** — WASD to move, Space up, Shift down, hold **Ctrl** to go faster.
-- **IFC / Navmesh** — real BIM mesh, or a simplified portal/navmesh view of the walkable model.
-- **Storey filter** — clip which floors you see in 3D. Independent of the 2D storey dropdown.
+Switch the 2D Viewer from **IFC** to **Navmesh**. You should see walkable **regions**, door / heal / exit **portals**, stairs (Legend → **Stair**, hideable like furniture), and (if the layer is on) furniture. **Names** hides room titles on both tabs.
 
-Clicking a **Worst bottlenecks** row (when evacuation load is on) flies 3D to that door or stair as well as switching the 2D storey.
+If the bar says **Recalculating navmesh…**, wait — exclusions and first load rebuild the grids.
+
+Everyday routing runs on this **per-storey walkability grid**, not on Graph nodes.
+
+| You see | Meaning |
+| --- | --- |
+| Tinted regions | Walkable rooms on this storey. |
+| Portal circles | Doors, heals, exits (kind by colour). |
+| Pale fill + diagonal slash | **Blocked room** (session what-if). |
+| Slash on a portal | **Blocked door / opening**. |
+| Dashed / hazard stroke | Unreachable given current blocks and Removals. |
+
+### Selection vs block (do this before or after a route)
+
+- **Left-click** a portal or room — select after a short delay. **Left-click a stair** (when the Stair layer is on) selects it. Stairs are not session-blocked; use Control / Graph **Remove** for that.
+- **Double-click a portal** — **block / unblock** that door or opening (slash on the circle).
+- **Double-click a space** — **block / unblock** the **whole room** (pale fill + diagonal slash). Routes will not enter it; evacuation treats it as closed. The room is **not** Removed.
+
+The status chip **N blocked · clear** clears all blocked doors and rooms at once. The IFC file is unchanged. **N selected · clear** is a separate chip (also on the IFC tab) and only drops highlights.
 
 ---
 
-## 7. Graph Viewer
+## 7. Routing (2D pins + 3D blue tube)
 
-Rooms (and stairs/lifts) as nodes, laid out by storey. **Everyday paths are not picked here** — use Navmesh right-click on the plan.
+Still on **Navmesh**. This is the first time the **blue tube** should appear in 3D.
+
+### Point to point (**Route**)
+
+1. Choose **Route**.
+2. **Right-click** a walkable spot — start pin.
+3. **Right-click** another spot — end pin (can be on **another storey**; stairs/lifts bridge floors).
+
+The **2D coloured line** and the **3D blue tube** are the same walkable path: through doors, **around furniture**, about **40 cm** off walls so it does not scrape inner corners. In a very narrow pinch it may get closer because there is no wider option.
+
+Look back at the **3D Viewer**:
+
+- The tube floats about **0.7 m** above the slab.
+- It stays visible in **both** 3D modes (IFC mesh and 3D Navmesh overlay). Storey clip still hides floors you turned off.
+- A **multi-storey** route is **one tube per floor**. Stairs and lifts are **not** drawn as ramps — you see the path on Floor A, then separately on Floor B.
+- **Long right-click** on the plan clears pins, the 2D line, and the tube.
+- Click **inside** a tinted region. A miss does nothing useful.
+
+### Nearest exit (**Nearest exit**)
+
+1. Choose **Nearest exit**.
+2. **Right-click** one point.
+
+INFER searches for the closest reachable **exit**, including via stairs to another floor. Same 2D line + 3D tube.
+
+### Share (once a route exists)
+
+The top bar shows **Share**:
+
+- **GLB** download (the **blue route tube** plus rooms, or live IFC geometry if the 3D pane is open and loaded).
+- On **iPhone**, **USDZ** for Quick Look / AR when offered.
+- **Short-lived share link + QR** so another device on the same network can open the 3D path without installing INFER.
+
+If the 3D pane is closed, export uses a simpler extruded-plan stand-in, not full BIM materials.
+
+---
+
+## 8. Evacuation load
+
+Still on **Navmesh**, turn on **Evacuation load**.
+
+INFER pretends every **unblocked** room walks to its nearest exit and **heats** the doors and stairs that would carry the most traffic. Larger rooms count for more than tiny ones (~area, not a real headcount file). Rooms you **blocked** are omitted (they do not generate traffic).
+
+- You may see **computing…** on a big building.
+- Blocking a door or a room **changes the heat**.
+- **Worst bottlenecks** (top-right list): ranked doors/stairs; click a row to jump 2D storey and **fly 3D** to that opening.
+
+This is a **planning sketch**, not a certified fire-engineering model.
+
+---
+
+## 9. Graph Viewer
+
+Rooms (and stairs/lifts) as nodes, laid out by storey. **Do not pick everyday paths here** — that was Navmesh right-click.
 
 - **Scroll** — zoom. **Drag background** — pan. **Fit** — whole graph.
 - **Left-click** a space or link — select (multi-select is allowed).
-- **Right-click a node** — **remove** or restore that entity from the live graph (soft exclude). The room can still show as a ghost on the plan.
+- **Right-click a node** — **Remove** or restore that entity from the live graph (soft exclude). The room can still show as a ghost on the plan.
 - **Right-click a link** — disable or restore (disabled links look dashed).
 
-**Graph variant** (dropdown) — only these two appear in the UI:
+**Graph variant** (dropdown) — only these two:
 
 | Variant | What it is |
 | --- | --- |
@@ -147,111 +234,55 @@ Rooms (and stairs/lifts) as nodes, laid out by storey. **Everyday paths are not 
 
 Healed links are coloured: **yellow** door heal, **green** space opening, **purple** stair. Grey is an authored IFC relation. Nested “parent” rooms can show a **red circle** (a large space that contains smaller ones).
 
-There is **no Topologic / TopologicPy choice** in the operator UI. That backend variant is an unfinished optional experiment, not part of a demo.
-
 ---
 
-## 8. Control panel
+## 10. Control panel
 
-The **Control** tray (right):
+Open the **Control** strip on the right (it is collapsed after ingest):
 
 - Filter by **level** and **category** (region, IFC door, door heal, space heal, exit, stair/lift).
 - Search names.
-- See the current selection.
+- See the current selection. Expand a row for details.
+- **Routing** on a portal or space: **Live**, **Live · Blocked**, **Removed**, or **Removed · Blocked**.
 - **Remove** or restore (same idea as Graph Viewer right-click).
 
 Use Control when you need a door by name instead of hunting on the plan.
 
-**Remove vs block:** Remove takes the entity out of the live graph/navmesh until you restore it. **Block** (next section) is a session what-if: the entity stays drawn, with a slash.
+### Remove vs block
+
+| Action | Where | What happens | File |
+| --- | --- | --- | --- |
+| **Remove** | Control or Graph right-click | Entity leaves the **live** graph / navmesh until you restore it | IFC unchanged |
+| **Block** | Navmesh **double-click** | Door or **whole room** stays drawn, with a slash. Routing and evac **skip** it for this session | IFC unchanged |
+
+Block is “this door is locked” or “this room is closed today.” Remove is “treat this stair / door as if it were not in the model.”
 
 ---
 
-## 9. Ask for a walkable route (Navmesh tab)
-
-Switch the 2D Viewer to **Navmesh**. You should see walkable **regions**, door/heal/exit **portals**, and (if enabled) furniture.
-
-If the bar says **Recalculating navmesh…**, wait — exclusions and first load rebuild the grids.
-
-### Point to point (**Route**)
-
-1. Choose **Route**.
-2. **Right-click** a walkable spot — start pin.
-3. **Right-click** another spot — end pin (can be on **another storey**; stairs/lifts bridge floors).
-
-The line stays in rooms, goes through doors, **around furniture**, and tries to stay about **40 cm** off walls so it does not scrape inner corners. In a very narrow pinch it may get closer because there is no wider option.
-
-- **Long right-click** — clear the route.
-- Click **inside** a tinted region. A miss does nothing useful.
-
-### Nearest exit (**Nearest exit**)
-
-1. Choose **Nearest exit**.
-2. **Right-click** one point.
-
-INFER searches for the closest reachable **exit**, including via stairs to another floor.
-
-### Selection vs block
-
-On Navmesh:
-
-- **Left-click** a portal or room — select after a short delay (Inspector / Control).
-- **Double-click a portal** — **block / unblock** that door or opening for this session (slash on the circle).
-- **Double-click a space** — **block / unblock** the whole room (pale fill + diagonal slash). Routing and evacuation skip it; the room is not removed.
-
-The status chip **N blocked · clear** clears all blocked doors and rooms at once. The IFC file is unchanged.
-
----
-
-## 10. Evacuation load
-
-Still on **Navmesh**, turn on **Evacuation load**.
-
-INFER pretends every **unblocked** room walks to its nearest exit and **heats** the doors and stairs that would carry the most traffic. Larger rooms count for more than tiny ones (~area, not a real headcount file).
-
-- You may see **computing…** on a big building.
-- Blocking a door or a room **changes the heat**.
-- **Worst bottlenecks** (top-right list): ranked doors/stairs; click a row to jump 2D storey and fly 3D to that opening.
-
-This is a **planning sketch**, not a certified fire-engineering model.
-
----
-
-## 11. Share and export a route
-
-When a **navmesh route** exists (start and end, or nearest-exit path), the top bar shows **Share**.
-
-- **GLB** download (route tube plus rooms, or live IFC geometry if the 3D pane is open and loaded).
-- On **iPhone**, **USDZ** for Quick Look / AR when offered.
-- **Short-lived share link + QR** so another device on the same network can open the 3D path without installing INFER.
-
-If the 3D pane is closed, export uses a simpler extruded-plan stand-in, not full BIM materials.
-
----
-
-## 12. Limits (read this before a demo)
+## 11. Limits (read this before a demo)
 
 - **POC quality.** Paths, heals, and exits are for demonstration. Do not use them as the sole basis for life-safety sign-off.
 - **IFC quality matters.** Missing spaces, missing doors, or furniture with no usable mesh leave gaps.
 - **Refresh loses the UI session.** Re-open the model.
-- **One storey on the 2D plan.** Change the dropdown to see another floor; a multi-storey *route* still draws the piece on the storey you are viewing.
+- **One storey on the 2D plan.** Change the dropdown to see another floor; a multi-storey *route* still draws the 2D piece on the storey you are viewing. The **3D tube** still shows every floor on the path (subject to the 3D storey filter).
 - Walls on the IFC plan can still look like simple strips (hulls). Furniture uses true concave occupancy.
 - A few odd furniture types may have no extractable plan outline and will not draw or block.
 
 ---
 
-## 13. Quick recipes
+## 12. Quick recipes
 
-**“Show me the building.”**  
-Open model → wait for toast → 2D **IFC** tab, pick a storey → Legend if cluttered → 3D Orbit or Fly.
+**Demo run (preferred).**  
+Open model → wait for toast → **3D** Orbit/Fly (no route yet) → **2D IFC** storey + Legend → **Navmesh** (regions, portals, optional block) → **Route** or **Nearest exit** (point at the **blue tube** in 3D) → **Evacuation load** → **Graph** → open **Control**.
 
 **“Get me from this desk to the lobby.”**  
-Navmesh → **Route** → right-click desk well → switch storey if needed → right-click lobby.
+Navmesh → **Route** → right-click desk well → switch storey if needed → right-click lobby. Check the **blue tube** in 3D (one tube per floor if you crossed stairs).
 
 **“Nearest way out from here.”**  
 Navmesh → **Nearest exit** → right-click.
 
 **“This door is locked” / “This room is closed.”**  
-Navmesh → double-click the portal or the space → re-run the route or refresh evacuation load. Unblock the same way, or **N blocked · clear**.
+Navmesh → **double-click** the portal or the **space** → re-run the route or refresh evacuation load. Unblock the same way, or **N blocked · clear**.
 
 **“This stair should not exist in the live model.”**  
 Control or Graph → **Remove** the stair (not the same as a session block). Restore from Control / Graph.
@@ -260,16 +291,16 @@ Control or Graph → **Remove** the stair (not the same as a session block). Res
 Navmesh → Evacuation load → read the heat and **Worst bottlenecks**.
 
 **“Why won’t it route?”**  
-You are on the IFC tab (no pins). Or the click missed a region. Or start and end are disconnected (blocked door/room, removed entity, sparse **IFC relations** graph). Switch to **Geometry rules**, unblock, pick points inside rooms.
+You are on the IFC tab (no pins). Or the click missed a region. Or start and end are disconnected (blocked door/room, Removed entity, sparse **IFC relations** graph). Switch to **Geometry rules**, unblock, pick points inside rooms.
 
 ---
 
-## 14. For developers (short)
+## 13. For developers (short)
 
 | Need | Where |
 | --- | --- |
 | Run / API | [README.md](../README.md), [backend/README.md](../backend/README.md) |
-| Graph variants (including unused topologic API) | [graph-variants.md](graph-variants.md) |
+| Graph variant internals | [graph-variants.md](graph-variants.md) |
 | Graph pane internals | [graph-viewer.md](graph-viewer.md) |
 | Interactive API | http://127.0.0.1:8000/docs |
 

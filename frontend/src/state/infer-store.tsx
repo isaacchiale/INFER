@@ -40,16 +40,15 @@ export type NavmeshRoute = {
   graphNodeIds: string[] | null;
 };
 
-/**
- * One door/exit/stair/lift's evacuation-load result, in plan space —
- * FloorplanViewer computes the full building-wide load (it already owns the
- * "what-if block this door" state the calculation depends on) and publishes
- * this flattened, storey-tagged list so InferModelViewport can lift each
- * point into Three coordinates and render its own 3D markers, the same way
- * the two panes already each build their own navmesh overlay from shared
- * footprints/graph state rather than one pane pushing the other's computed
- * Three.js geometry.
- */
+  /**
+   * One door/exit/stair/lift's evacuation-load result, in plan space —
+   * FloorplanViewer computes the full building-wide load (blocked portals /
+   * spaces live on ModelDataState) and publishes this flattened, storey-tagged
+   * list so InferModelViewport can lift each point into Three coordinates and
+   * render its own 3D markers, the same way the two panes already each build
+   * their own navmesh overlay from shared footprints/graph state rather than
+   * one pane pushing the other's computed Three.js geometry.
+   */
 export type EvacuationLoadMarker = {
   id: string;
   storeyId: string;
@@ -91,7 +90,7 @@ interface ViewportState {
   focusedElementId: string | null;
   setFocusedElementId: (id: string | null) => void;
 
-  /** Control tray expanded (docked right); collapsed leaves a thin strip. */
+  /** Control tray expanded (docked right); collapsed leaves a thin strip. Closed until the operator opens it. */
   controlPanelOpen: boolean;
   setControlPanelOpen: (open: boolean) => void;
 
@@ -148,6 +147,12 @@ interface ModelDataState {
     nodeIds: ReadonlySet<string>,
     edgeIds: ReadonlySet<string>,
   ) => void;
+  /** Session what-if: portals closed without Remove. */
+  blockedPortalIds: ReadonlySet<string>;
+  setBlockedPortalIds: (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => void;
+  /** Session what-if: spaces closed without Remove (`space:…`). */
+  blockedSpaceIds: ReadonlySet<string>;
+  setBlockedSpaceIds: (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => void;
   graphSource: "model" | "none";
   setModelGraph: (payload: {
     modelId: string;
@@ -237,7 +242,7 @@ function ViewportProvider({ children }: { children: ReactNode }) {
   const [showEvacuationLoad, setShowEvacuationLoad] = useState(false);
   const [selectedElementIds, setSelectedElementIds] = useState<string[]>([]);
   const [focusedElementId, setFocusedElementId] = useState<string | null>(null);
-  const [controlPanelOpen, setControlPanelOpen] = useState(true);
+  const [controlPanelOpen, setControlPanelOpen] = useState(false);
   const [ingestOpen, setIngestOpen] = useState(false);
   const [pendingIfc, setPendingIfc] = useState<{ name: string; buffer: Uint8Array } | null>(
     null,
@@ -356,6 +361,26 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
   const [excludedEdgeIds, setExcludedEdgeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [blockedPortalIds, setBlockedPortalIdsState] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [blockedSpaceIds, setBlockedSpaceIdsState] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  const setBlockedPortalIds = useCallback(
+    (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => {
+      setBlockedPortalIdsState((prev) => (typeof ids === "function" ? ids(new Set(prev)) : ids));
+    },
+    [],
+  );
+
+  const setBlockedSpaceIds = useCallback(
+    (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => {
+      setBlockedSpaceIdsState((prev) => (typeof ids === "function" ? ids(new Set(prev)) : ids));
+    },
+    [],
+  );
 
   const toggleExcludedNode = useCallback(
     (nodeId: string) => {
@@ -418,6 +443,8 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       setViewerFocusRequest(null);
       setExcludedNodeIds(new Set());
       setExcludedEdgeIds(new Set());
+      setBlockedPortalIdsState(new Set());
+      setBlockedSpaceIdsState(new Set());
       const firstStorey =
         payload.footprints?.storeys[0]?.global_id ?? payload.entities.storeys[0]?.global_id;
       if (firstStorey) setActiveStoreyId(firstStorey);
@@ -437,6 +464,8 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
     setViewerFocusRequest(null);
     setExcludedNodeIds(new Set());
     setExcludedEdgeIds(new Set());
+    setBlockedPortalIdsState(new Set());
+    setBlockedSpaceIdsState(new Set());
     setViewerCameraPose(null);
     setViewerModelBounds(null);
     setViewerCoordInverse(null);
@@ -470,6 +499,10 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       toggleExcludedEdge,
       clearExcludedEdges,
       replaceExcluded,
+      blockedPortalIds,
+      setBlockedPortalIds,
+      blockedSpaceIds,
+      setBlockedSpaceIds,
       graphSource: connectivityGraph ? "model" : "none",
       setModelGraph,
       clearModelGraph,
@@ -492,6 +525,10 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       toggleExcludedEdge,
       clearExcludedEdges,
       replaceExcluded,
+      blockedPortalIds,
+      setBlockedPortalIds,
+      blockedSpaceIds,
+      setBlockedSpaceIds,
       setModelGraph,
       clearModelGraph,
     ],

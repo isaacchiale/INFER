@@ -83,7 +83,14 @@ export type FloorplanPalette = {
   canvasBg: string;
 };
 
-export type PlanLayer = "spaces" | "walls" | "doors" | "stairs" | "furniture" | "route";
+export type PlanLayer =
+  | "spaces"
+  | "walls"
+  | "doors"
+  | "stairs"
+  | "furniture"
+  | "route"
+  | "labels";
 
 function polygonPathD(polygon: Point2[]): string {
   return polygon.map((p, i) => `${i === 0 ? "M" : "L"}${p.x} ${p.y}`).join(" ") + " Z";
@@ -308,6 +315,77 @@ export function MapPin({
   );
 }
 
+function StairOverlays({
+  stairs,
+  excludedNodeIds,
+  selectedStairIds,
+  focusedElementId,
+  roomStroke,
+  selectedStroke,
+}: {
+  stairs: StairFootprint[];
+  excludedNodeIds: ReadonlySet<string>;
+  selectedStairIds: ReadonlySet<string>;
+  focusedElementId: string | null;
+  roomStroke: number;
+  selectedStroke: number;
+}) {
+  const stairClipPrefix = `stair-tread-clip-${useId().replace(/[^a-zA-Z0-9-]/g, "")}`;
+  return (
+    <>
+      {stairs.map((s) => {
+        const clipId = `${stairClipPrefix}-${s.global_id}`;
+        const excluded = excludedNodeIds.has(`stair:${s.global_id}`);
+        const selected = selectedStairIds.has(s.global_id);
+        const focused = focusedElementId === `stair:${s.global_id}`;
+        const sw = selected ? selectedStroke * (focused ? 2.2 : 1) : roomStroke * 1.4;
+        return (
+          <g key={`stair:${s.global_id}`}>
+            <defs>
+              <clipPath id={clipId}>
+                <path d={polygonPathD(s.polygon)} />
+              </clipPath>
+            </defs>
+            <path
+              d={polygonPathD(s.polygon)}
+              fill={
+                selected && !excluded
+                  ? `color-mix(in oklch, var(--selection) ${focused ? 70 : 22}%, transparent)`
+                  : "none"
+              }
+              stroke={selected ? "var(--selection)" : "var(--stair-glyph)"}
+              strokeWidth={sw}
+              strokeDasharray={excluded ? `${sw * 3} ${sw * 2}` : undefined}
+              opacity={excluded ? 0.6 : 1}
+              className={
+                focused
+                  ? excluded
+                    ? "selection-glow-stroke"
+                    : "selection-glow"
+                  : undefined
+              }
+            >
+              <title>
+                {(s.name ? `Stair: ${s.name}` : "Stair") +
+                  (excluded ? " (removed — restore from Control)" : "")}
+              </title>
+            </path>
+            <path
+              d={stairTreadLinesD(s.polygon, STAIR_TREAD_SPACING_M)}
+              fill="none"
+              stroke={selected ? "var(--selection)" : "var(--stair-glyph)"}
+              strokeWidth={roomStroke * 0.8}
+              clipPath={`url(#${clipId})`}
+              className="pointer-events-none"
+              opacity={excluded ? 0.6 : 1}
+            />
+          </g>
+        );
+      })}
+    </>
+  );
+}
+
 export type FloorplanSvgLayersProps = {
   planDisplayMode: "ifc" | "navmesh";
   layers: Record<PlanLayer, boolean>;
@@ -323,8 +401,8 @@ export type FloorplanSvgLayersProps = {
   navmeshStart: Point2 | null;
   navmeshEnd: Point2 | null;
   isExitRoute: boolean;
-  blockedPortalIds: Set<string>;
-  blockedSpaceIds: Set<string>;
+  blockedPortalIds: ReadonlySet<string>;
+  blockedSpaceIds: ReadonlySet<string>;
   /** Evacuation-bottleneck overlay. When set, room fills and stairNodes (stairs aren't part of storeyNavmesh.portals at all) render via the continuous heatmap texture — see evacuationHeatTexture. Portal/stair markers themselves always keep their plain kind color/size. Null/omitted leaves the normal navmesh look with no heatmap. */
   evacuationLoad?: EvacuationLoadResult | null;
   doorsByGlobalId: Map<string, DoorPortal>;
@@ -397,7 +475,6 @@ function FloorplanSvgLayersImpl({
   // useId()'s colons are valid in a url(#...) fragment reference, but
   // stripped anyway to sidestep any doubt rather than rely on that.
   const heatClipId = `evac-heat-clip-${useId().replace(/[^a-zA-Z0-9-]/g, "")}`;
-  const stairClipPrefix = `stair-tread-clip-${useId().replace(/[^a-zA-Z0-9-]/g, "")}`;
   const routeD = smoothPolylinePathD(pathPoints);
   const portalLoad = evacuationLoad?.portalLoad ?? null;
   const stairNodes = evacuationLoad?.stairNodes ?? [];
@@ -544,7 +621,7 @@ function FloorplanSvgLayersImpl({
                           (excluded ? " (excluded — right-click to restore)" : "")}
                       </title>
                     </path>
-                    {s.name ? (
+                    {layers.labels && s.name ? (
                       <g transform={`translate(${c.x} ${c.y})`}>
                         <text
                           transform="scale(1,-1)"
@@ -563,59 +640,16 @@ function FloorplanSvgLayersImpl({
                 );
               })
             : null}
-          {layers.stairs
-            ? stairs.map((s) => {
-                const clipId = `${stairClipPrefix}-${s.global_id}`;
-                const excluded = excludedNodeIds.has(`stair:${s.global_id}`);
-                const selected = selectedStairIds.has(s.global_id);
-                const focused = focusedElementId === `stair:${s.global_id}`;
-                const sw = selected
-                  ? selectedStroke * (focused ? 2.2 : 1)
-                  : roomStroke * 1.4;
-                return (
-                  <g key={`stair:${s.global_id}`}>
-                    <defs>
-                      <clipPath id={clipId}>
-                        <path d={polygonPathD(s.polygon)} />
-                      </clipPath>
-                    </defs>
-                    <path
-                      d={polygonPathD(s.polygon)}
-                      fill={
-                        selected && !excluded
-                          ? `color-mix(in oklch, var(--selection) ${focused ? 70 : 22}%, transparent)`
-                          : "none"
-                      }
-                      stroke={selected ? "var(--selection)" : "var(--stair-glyph)"}
-                      strokeWidth={sw}
-                      strokeDasharray={excluded ? `${sw * 3} ${sw * 2}` : undefined}
-                      opacity={excluded ? 0.6 : 1}
-                      className={
-                        focused
-                          ? excluded
-                            ? "selection-glow-stroke"
-                            : "selection-glow"
-                          : undefined
-                      }
-                    >
-                      <title>
-                        {(s.name ? `Stair: ${s.name}` : "Stair") +
-                          (excluded ? " (removed — restore from Control)" : "")}
-                      </title>
-                    </path>
-                    <path
-                      d={stairTreadLinesD(s.polygon, STAIR_TREAD_SPACING_M)}
-                      fill="none"
-                      stroke={selected ? "var(--selection)" : "var(--stair-glyph)"}
-                      strokeWidth={roomStroke * 0.8}
-                      clipPath={`url(#${clipId})`}
-                      className="pointer-events-none"
-                      opacity={excluded ? 0.6 : 1}
-                    />
-                  </g>
-                );
-              })
-            : null}
+          {layers.stairs ? (
+            <StairOverlays
+              stairs={stairs}
+              excludedNodeIds={excludedNodeIds}
+              selectedStairIds={selectedStairIds}
+              focusedElementId={focusedElementId}
+              roomStroke={roomStroke}
+              selectedStroke={selectedStroke}
+            />
+          ) : null}
           {layers.furniture
             ? furniture.map((item) => (
                 <path
@@ -784,7 +818,7 @@ function FloorplanSvgLayersImpl({
                     />
                   </>
                 ) : null}
-                {r.name ? (
+                {layers.labels && r.name ? (
                   <g transform={`translate(${c.x} ${c.y})`}>
                     <text
                       transform="scale(1,-1)"
@@ -820,6 +854,16 @@ function FloorplanSvgLayersImpl({
                 </path>
               ))
             : null}
+          {layers.stairs ? (
+            <StairOverlays
+              stairs={stairs}
+              excludedNodeIds={excludedNodeIds}
+              selectedStairIds={selectedStairIds}
+              focusedElementId={focusedElementId}
+              roomStroke={roomStroke}
+              selectedStroke={selectedStroke}
+            />
+          ) : null}
           {storeyNavmesh?.portals.map((p: NavmeshPortal) => {
             const blocked = blockedPortalIds.has(p.id);
             const selected = selectedPortalIds.has(p.id);

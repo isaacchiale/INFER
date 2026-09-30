@@ -44,8 +44,6 @@ def _footer(slide, prs, page: str) -> None:
     box = slide.shapes.add_textbox(Inches(0.5), Inches(7.15), Inches(11.5), Inches(0.28))
     p = box.text_frame.paragraphs[0]
     _set_run(p.add_run(), "INFER  ·  internship POC  ·  not for life-safety sign-off", size=11, color=MUTED)
-    r = box.text_frame.paragraphs[0].add_run()
-    # page number on the right via a second box
     num = slide.shapes.add_textbox(Inches(12.2), Inches(7.15), Inches(0.7), Inches(0.28))
     np = num.text_frame.paragraphs[0]
     np.alignment = PP_ALIGN.RIGHT
@@ -99,7 +97,6 @@ def main() -> None:
         n += 1
         return str(n)
 
-    # 1 title
     s = _blank(prs)
     bg = s.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, prs.slide_height)
     bg.fill.solid()
@@ -112,30 +109,39 @@ def main() -> None:
     t = s.shapes.add_textbox(Inches(0.7), Inches(2.1), Inches(12), Inches(1))
     _set_run(t.text_frame.paragraphs[0].add_run(), "INFER", size=48, bold=True, color=WHITE)
     st = s.shapes.add_textbox(Inches(0.7), Inches(3.15), Inches(12), Inches(0.6))
-    _set_run(st.text_frame.paragraphs[0].add_run(), "Intelligent Navigation and Facility Environment Reasoning", size=20, color=RGBColor(0xCB, 0xD5, 0xE1))
+    _set_run(
+        st.text_frame.paragraphs[0].add_run(),
+        "Intelligent Navigation and Facility Environment Reasoning",
+        size=20,
+        color=RGBColor(0xCB, 0xD5, 0xE1),
+    )
     sub = s.shapes.add_textbox(Inches(0.7), Inches(4.0), Inches(11), Inches(1.2))
     _set_run(
         sub.text_frame.paragraphs[0].add_run(),
-        "User guide  ·  open a building, read 3D / plan / graph, route, what-if, share",
+        "Demo order  ·  3D (no tube) → 2D plan / navmesh / route+tube / evac → graph → Control",
         size=18,
         color=RGBColor(0x94, 0xA3, 0xB8),
     )
     ft = s.shapes.add_textbox(Inches(0.7), Inches(6.6), Inches(11), Inches(0.4))
-    _set_run(ft.text_frame.paragraphs[0].add_run(), "Internship proof-of-concept  ·  internal use", size=14, color=RGBColor(0x64, 0x74, 0x8B))
+    _set_run(
+        ft.text_frame.paragraphs[0].add_run(),
+        "Internship proof-of-concept  ·  internal use",
+        size=14,
+        color=RGBColor(0x64, 0x74, 0x8B),
+    )
 
-    # 2 what it does
     s = _blank(prs)
     _bar(s, prs)
     _title(s, "What INFER does")
-    _sub(s, "Turns a static IFC / IndoorGML file into something you can route through — without changing the BIM.")
+    _sub(s, "Run the demo in this order. The blue tube appears only when you ask for a route.")
     _bullets(
         s,
         [
-            "Ingest IFC or IndoorGML on this PC (spaces, doors, stairs, furniture).",
-            "Show 3D BIM, a 2D plan, and a room connectivity graph.",
-            "Right-click two points (or nearest exit) for a walkable path around desks.",
-            "Double-click a door or a room to close it for this session.",
-            "Evacuation heat + worst bottlenecks. Share GLB / QR (USDZ on iPhone).",
+            "1. 3D Viewer — orbit or fly the BIM. No route yet; no tube.",
+            "2. 2D Viewer — floorplan, then Navmesh, then routing (tube), then evac heat.",
+            "3. Graph Viewer — rooms as a network (not where you pick paths).",
+            "4. Control — search, selection, Remove / restore; Routing: Live / Removed / Blocked.",
+            "Ingest stays on this PC. Do not treat paths as certified life-safety.",
         ],
         0.55,
         1.4,
@@ -145,7 +151,6 @@ def main() -> None:
     )
     _footer(s, prs, next_page())
 
-    # 3 workspace
     s = _blank(prs)
     _bar(s, prs)
     _title(s, "The workspace: three panes")
@@ -154,10 +159,10 @@ def main() -> None:
     _bullets(
         s,
         [
-            "3D — orbit or fly; storey clip is independent of 2D.",
-            "2D — IFC drawing or Navmesh routing.",
-            "Graph — rooms as a network (not where you pick paths).",
-            "Control tray — find / remove / restore by name.",
+            "3D first — look around; no tube yet.",
+            "2D — IFC drawing, then Navmesh.",
+            "Graph — connectivity, not path picks.",
+            "Control starts collapsed — open it last.",
             "Refresh clears memory — open the file again.",
         ],
         9.1,
@@ -168,7 +173,6 @@ def main() -> None:
     )
     _footer(s, prs, next_page())
 
-    # 4 open model
     s = _blank(prs)
     _bar(s, prs)
     _title(s, "Open a model")
@@ -190,18 +194,36 @@ def main() -> None:
     )
     _footer(s, prs, next_page())
 
-    # 5 floor overview
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "2D Viewer — the floorplan")
-    _sub(s, "Same footprints the app draws. Example: Trapelo existing-conditions, Floor 2.")
+    _title(s, "1 · 3D Viewer")
+    _sub(s, "Look around first. Do not pick route pins yet — there is no blue tube until Navmesh routing.")
+    _bullets(
+        s,
+        [
+            "Orbit — drag around the building. Fly — WASD, Space up, Shift down, Ctrl faster, drag to look.",
+            "IFC — real mesh. Navmesh — portals / walkable overlay (still no tube until you route).",
+            "Storey filter is independent of the 2D dropdown (IFC). IndoorGML uses extruded footprints.",
+            "A camera disc will appear on the 2D plan once you open that pane.",
+        ],
+        0.55,
+        1.45,
+        12.2,
+        5.0,
+        size=18,
+    )
+    _footer(s, prs, next_page())
+
+    s = _blank(prs)
+    _bar(s, prs)
+    _title(s, "2 · 2D Viewer — the floorplan")
+    _sub(s, "IFC tab. Same footprints the app draws. Example: Trapelo existing-conditions, Floor 2.")
     _pic(s, "plan-floor2-overview.png", 0.45, 1.25, 12.4, 5.55)
     _footer(s, prs, next_page())
 
-    # 6 how to read
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "How to read the plan")
+    _title(s, "How to read the floorplan")
     _pic(s, "plan-cubicles-closeup.png", 0.4, 1.15, 8.0, 5.5)
     _bullets(
         s,
@@ -221,40 +243,18 @@ def main() -> None:
     )
     _footer(s, prs, next_page())
 
-    # 7 3D (see the building before picking pins)
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "3D Viewer")
-    _sub(s, "Independent storey clip from the 2D dropdown. IndoorGML uses extruded footprints, not BIM.")
-    _bullets(
-        s,
-        [
-            "Orbit — drag around the building.",
-            "Fly — WASD, Space up, Shift down, Ctrl faster.",
-            "IFC tab — real mesh. Navmesh tab — portals / walkable overlay.",
-            "Camera disc on the 2D plan tracks this viewpoint.",
-        ],
-        0.55,
-        1.45,
-        12.2,
-        5.0,
-        size=20,
-    )
-    _footer(s, prs, next_page())
-
-    # 8 routing
-    s = _blank(prs)
-    _bar(s, prs)
-    _title(s, "Ask for a route (Navmesh tab)")
+    _title(s, "Then switch to Navmesh")
     _pic(s, "plan-spaces-only.png", 0.4, 1.2, 7.6, 5.2)
     _bullets(
         s,
         [
-            "Switch 2D from IFC (drawing) to Navmesh.",
-            "Route: right-click start, then end (other floor is OK).",
-            "Nearest exit: right-click once.",
-            "Long right-click clears the path.",
-            "Path stays ~40 cm off walls and goes around desks.",
+            "Walkable regions + door / heal / exit portals.",
+            "This grid is what routing uses — not Graph nodes.",
+            "Double-click a portal or a room to block (slash).",
+            "N blocked · clear on the status bar.",
+            "Wait if it says Recalculating navmesh…",
         ],
         8.2,
         1.35,
@@ -264,62 +264,59 @@ def main() -> None:
     )
     _footer(s, prs, next_page())
 
-    # 9 what-if
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "What-if: block a door or a room")
-    _sub(s, "Session overlay only — the IFC file is never rewritten.")
+    _title(s, "Then routing — and the 3D tube")
+    _sub(s, "This is the first time you should see the blue tube in the 3D Viewer.")
     _bullets(
         s,
         [
-            "Navmesh: left-click selects (after a short delay).",
-            "Double-click a portal — slash on the door; routing treats it as closed.",
-            "Double-click a space — pale fill + slash; the whole room is closed.",
-            "Double-click again to unblock, or use “N blocked · clear”.",
-            "This is not Remove: Control / Graph right-click takes an entity out of the live model until you restore it.",
+            "Route: right-click start, then end (other floor is OK).",
+            "Nearest exit: right-click once.",
+            "2D coloured line + 3D blue tube = the same path (~40 cm off walls, around desks).",
+            "One tube per floor; no stair ramps. Long right-click clears both.",
+            "Share (GLB / QR / USDZ) appears on the top bar once a path exists.",
         ],
         0.55,
-        1.35,
+        1.45,
         12.2,
-        5.2,
+        5.0,
         size=18,
     )
     _footer(s, prs, next_page())
 
-    # 10 evac
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "Evacuation load")
+    _title(s, "Then evacuation load")
     _bullets(
         s,
         [
-            "Every unblocked room walks to its nearest exit (stairs/lifts included).",
-            "Heat on doors and stairs; larger rooms count more (area proxy, not a headcount file).",
-            "Blocking a door or room changes the heat.",
-            "Worst bottlenecks list — click a row to jump 2D storey and fly 3D there.",
+            "Still on Navmesh. Every unblocked room walks to its nearest exit.",
+            "Heat on doors and stairs; larger rooms count more (area, not a headcount file).",
+            "Blocked doors/rooms change the heat; blocked rooms do not generate traffic.",
+            "Worst bottlenecks — click a row to jump 2D storey and fly 3D there.",
             "A planning sketch, not a fire-engineer’s model.",
         ],
         0.55,
         1.35,
         12.2,
         5.2,
-        size=20,
+        size=18,
     )
     _footer(s, prs, next_page())
 
-    # 11 graph
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "Graph Viewer")
-    _sub(s, "Rooms as nodes. Most door nodes are hidden. Everyday paths: right-click the floorplan, not here.")
+    _title(s, "3 · Graph Viewer")
+    _sub(s, "Rooms as nodes. Most door nodes are hidden. Everyday paths: you already picked those on Navmesh.")
     _bullets(
         s,
         [
-            "Geometry rules (default) — IFC plus healed doors / openings / stairs. Use this to route.",
+            "Geometry rules (default) — IFC plus healed doors / openings / stairs.",
             "IFC relations — authored links only; often too sparse on real exports.",
-            "No TopologicPy in the UI — that API variant is an unfinished stub.",
+            "Those are the only two variants in the dropdown.",
             "Colours: yellow door heal, green opening, purple stair; grey = IFC. Red ring = nested parent.",
-            "Right-click node/link to remove or disable; restore from Control.",
+            "Right-click node/link to Remove or disable. Not the same as Navmesh block.",
         ],
         0.55,
         1.35,
@@ -329,27 +326,26 @@ def main() -> None:
     )
     _footer(s, prs, next_page())
 
-    # 12 control + share
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "Control tray and sharing")
+    _title(s, "4 · Control panel")
+    _sub(s, "Collapsed after ingest — open the strip on the right last.")
     _bullets(
         s,
         [
-            "Control (right): filter by level / category, search, Remove / restore.",
-            "When a navmesh route exists, Share on the top bar.",
-            "GLB download; USDZ on iPhone; short-lived link + QR on the same network.",
-            "Best 3D export if the 3D pane is open and IFC has finished loading.",
+            "Filter by level / category, search by name, expand a selected row.",
+            "Routing on a portal or space: Live, Live · Blocked, Removed, or Removed · Blocked.",
+            "Remove / restore — takes the entity out of the live model until you restore it.",
+            "Block stays on Navmesh double-click (slash). Do not mix the two up.",
         ],
         0.55,
         1.4,
         12.2,
         5.0,
-        size=20,
+        size=18,
     )
     _footer(s, prs, next_page())
 
-    # 13 limits
     s = _blank(prs)
     _bar(s, prs)
     _title(s, "Say this in a demo")
@@ -359,7 +355,7 @@ def main() -> None:
             "This is a POC. Do not treat paths or exits as certified life-safety.",
             "IFC quality matters — missing rooms or doors leave gaps.",
             "Refresh loses the UI session; derived files remain on disk.",
-            "2D shows one storey; a multi-storey route draws the piece on the floor you are viewing.",
+            "2D shows one storey; the 3D tube still shows every floor on the path.",
             "If it will not route: IFC tab, missed region, blocked door/room, or IFC-only graph.",
         ],
         0.55,
@@ -370,29 +366,33 @@ def main() -> None:
     )
     _footer(s, prs, next_page())
 
-    # 14 recipe
     s = _blank(prs)
     _bar(s, prs)
-    _title(s, "A five-minute walkthrough")
+    _title(s, "The walkthrough")
     _bullets(
         s,
         [
-            "1. Open model… and wait until the toast shows spaces and links.",
-            "2. 2D IFC tab → pick a storey → Legend if needed. Orbit or Fly in 3D.",
-            "3. Navmesh → Route → right-click two rooms (try another floor for the second click).",
-            "4. Nearest exit. Double-click a door, then a room; repeat the route.",
-            "5. Evacuation load + bottlenecks. Share if you want the 3D hand-off.",
+            "1. Open model… and wait for the toast. Stay in 3D — Orbit or Fly. No pins.",
+            "2. 2D IFC tab → storey + Legend. Then Navmesh → regions, optional block.",
+            "3. Route or Nearest exit. Point at the blue tube in 3D (one per floor if you used stairs).",
+            "4. Evacuation load + bottlenecks. Then Graph Viewer.",
+            "5. Open Control last. Share if you want GLB / QR.",
         ],
         0.55,
         1.4,
         12.2,
         5.2,
-        size=20,
+        size=18,
     )
     _footer(s, prs, next_page())
 
-    prs.save(OUT)
-    print("wrote", OUT)
+    try:
+        prs.save(OUT)
+        print("wrote", OUT)
+    except PermissionError:
+        fallback = OUT.with_name("INFER-user-guide-updated.pptx")
+        prs.save(fallback)
+        print(f"Locked {OUT.name}; wrote {fallback}")
 
 
 if __name__ == "__main__":
