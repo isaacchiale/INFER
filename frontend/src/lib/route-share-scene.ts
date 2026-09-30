@@ -17,11 +17,8 @@ const WALL_COLOR = 0xe7e2d8;
 const FURNITURE_COLOR = 0x0d9488;
 const DOOR_COLOR = 0xf59e0b;
 const TUBE_COLOR = 0x1d4ed8;
-const START_COLOR = 0x22c55e;
-const END_COLOR = 0xef4444;
 const TUBE_RADIUS_M = 0.12;
 const TUBE_HEIGHT_OFFSET_M = 0.05;
-const MARKER_RADIUS_M = 0.22;
 const ROOM_SLAB_HEIGHT_M = 0.03;
 /** Real wall height isn't in the footprint schema (2D polygons only) — a
  * typical ceiling height so the export reads as a building, not a floorplan. */
@@ -34,6 +31,26 @@ const FURNITURE_HEIGHT_M = 0.75;
 const DOOR_HEIGHT_M = 2.1;
 /** Marker sphere radius for a door with no measured width (DoorPortal.polygon absent). */
 const DOOR_MARKER_RADIUS_M = 0.15;
+
+/**
+ * Tune a mesh's own material in place. Only ever called on a mesh this file
+ * just built itself (prism()'s own return, or a locally-constructed sphere)
+ * — prism() is shared with footprint-scene.ts (the 3D Viewer's footprint
+ * rendering, a different feature), and it already constructs a fresh
+ * MeshStandardMaterial per call, so mutating what it returns here can never
+ * bleed into that other consumer's meshes.
+ */
+function tuneMaterial(
+  mesh: THREE.Mesh,
+  opts: { metalness?: number; roughness?: number; emissive?: number; emissiveIntensity?: number },
+): THREE.Mesh {
+  const material = mesh.material as THREE.MeshStandardMaterial;
+  if (opts.metalness != null) material.metalness = opts.metalness;
+  if (opts.roughness != null) material.roughness = opts.roughness;
+  if (opts.emissive != null) material.emissive.setHex(opts.emissive);
+  if (opts.emissiveIntensity != null) material.emissiveIntensity = opts.emissiveIntensity;
+  return mesh;
+}
 
 type StoreySegment = { storeyId: string; points: Point2D[] };
 
@@ -79,7 +96,12 @@ export function planPoint(x: number, y: number, elevationM: number): THREE.Vecto
  * same negation planPoint applies explicitly. Flipping the shape's Y here
  * too would cancel it back out and reintroduce the mirror bug.
  */
-export function prism(polygon: Point2D[], elevationM: number, heightM: number, color: number): THREE.Mesh {
+export function prism(
+  polygon: Point2D[],
+  elevationM: number,
+  heightM: number,
+  color: number,
+): THREE.Mesh {
   const shape = new THREE.Shape(polygon.map((p) => new THREE.Vector2(p.x, p.y)));
   const geometry = new THREE.ExtrudeGeometry(shape, {
     depth: Math.max(heightM, 0.01),
@@ -101,7 +123,19 @@ function routeTube(points: Point2D[], elevationM: number): THREE.Mesh | null {
   const curve = new THREE.CatmullRomCurve3(points.map((p) => planPoint(p.x, p.y, y)));
   const segments = Math.max(points.length * 4, 8);
   const geometry = new THREE.TubeGeometry(curve, segments, TUBE_RADIUS_M, 8, false);
-  const material = new THREE.MeshStandardMaterial({ color: TUBE_COLOR, roughness: 0.4 });
+  // No emissive here on purpose: an earlier version glowed, but glTF export
+  // silently drops this scene's HemisphereLight (glTF has no ambient-light
+  // equivalent) and the exported directional lights' aim isn't reliably
+  // preserved either — so in a real AR viewer the glowing tube/markers were
+  // the only reliably lit thing on screen, and phone camera auto-exposure
+  // crushed everything else (rooms, walls) to near-black around them. Flat
+  // saturated color reads fine under any viewer's own default lighting/IBL
+  // without risking that.
+  const material = new THREE.MeshStandardMaterial({
+    color: TUBE_COLOR,
+    roughness: 0.35,
+    metalness: 0.15,
+  });
   return new THREE.Mesh(geometry, material);
 }
 
@@ -115,11 +149,18 @@ function routeTube(points: Point2D[], elevationM: number): THREE.Mesh | null {
  */
 function doorMesh(door: DoorPortal, elevationM: number): THREE.Object3D | null {
   if (door.polygon && door.polygon.length >= 3) {
-    return prism(door.polygon, elevationM, DOOR_HEIGHT_M, DOOR_COLOR);
+    return tuneMaterial(prism(door.polygon, elevationM, DOOR_HEIGHT_M, DOOR_COLOR), {
+      metalness: 0.2,
+      roughness: 0.5,
+    });
   }
   if (door.point) {
     const geometry = new THREE.SphereGeometry(DOOR_MARKER_RADIUS_M, 12, 12);
-    const material = new THREE.MeshStandardMaterial({ color: DOOR_COLOR });
+    const material = new THREE.MeshStandardMaterial({
+      color: DOOR_COLOR,
+      metalness: 0.2,
+      roughness: 0.5,
+    });
     const mesh = new THREE.Mesh(geometry, material);
     mesh.position.copy(planPoint(door.point.x, door.point.y, elevationM + DOOR_HEIGHT_M / 2));
     return mesh;
@@ -128,44 +169,11 @@ function doorMesh(door: DoorPortal, elevationM: number): THREE.Object3D | null {
 }
 
 /**
- * Door overlay for the live-geometry export path (buildExportGroup in
- * live-scene-export.ts), which — unlike buildRouteShareScene below — has no
- * idea what a FootprintsDocument is; it only knows about fragments'
- * geometry. Real IFC doors frequently have no solid geometry of their own
- * to fetch, so this reuses the same door data the proxy path (and the
- * Floorplan pane) already draws from, scoped to `storeyIds` so a Share
- * export only shows doors on the storeys the route actually crosses.
- */
-export function buildDoorOverlay(
-  footprints: FootprintsDocument,
-  storeyIds: ReadonlySet<string>,
-): THREE.Group {
-  const group = new THREE.Group();
-  const elevations = storeyElevationsM(footprints);
-  const added = new Set<string>();
-  for (const door of footprints.doors ?? []) {
-    if (door.incomplete) continue;
-    if (door.storey_global_id != null && !storeyIds.has(door.storey_global_id)) continue;
-    if (added.has(door.global_id)) continue;
-    added.add(door.global_id);
-    const elevationM = door.storey_global_id ? (elevations.get(door.storey_global_id) ?? 0) : 0;
-    const mesh = doorMesh(door, elevationM);
-    if (mesh) group.add(mesh);
-  }
-  return group;
-}
-
-function marker(point: Point2D, elevationM: number, color: number): THREE.Mesh {
-  const geometry = new THREE.SphereGeometry(MARKER_RADIUS_M, 16, 16);
-  const material = new THREE.MeshStandardMaterial({ color });
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.position.copy(planPoint(point.x, point.y, elevationM + TUBE_HEIGHT_OFFSET_M));
-  return mesh;
-}
-
-/**
  * Null when the route has no drawable points on any storey (e.g. an
  * in-progress route with only a start pin) — nothing worth exporting yet.
+ *
+ * No start/end marker spheres: the tube's own ends show where the route
+ * starts and stops, and markers didn't hold up in AR testing.
  */
 export function buildRouteShareScene(
   route: NavmeshRoute,
@@ -176,10 +184,14 @@ export function buildRouteShareScene(
 
   const elevations = storeyElevationsM(footprints);
   const scene = new THREE.Scene();
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.5));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.2);
-  sun.position.set(3, 8, 4);
-  scene.add(sun);
+  // No baked lights: glTF export silently drops HemisphereLight entirely
+  // (no ambient-light equivalent in the format) and doesn't reliably
+  // preserve a DirectionalLight's aim either. Every mainstream glTF/USDZ
+  // viewer (AR Quick Look, Android Scene Viewer, model-viewer) already
+  // applies its own default environment lighting to arbitrary content —
+  // that's what actually renders this correctly on a phone, and it's why
+  // this scene's flat saturated colors are chosen to read fine under any
+  // such lighting without this export needing to bring its own.
 
   // A wall with no storey_global_id is shown "on every storey" elsewhere in
   // the app (FloorplanViewer); here every segment renders simultaneously in
@@ -195,7 +207,12 @@ export function buildRouteShareScene(
     for (const space of footprints.spaces) {
       if (space.incomplete || space.polygon.length < 3) continue;
       if (space.storey_global_id !== segment.storeyId) continue;
-      scene.add(prism(space.polygon, elevationM, ROOM_SLAB_HEIGHT_M, ROOM_COLOR));
+      scene.add(
+        tuneMaterial(prism(space.polygon, elevationM, ROOM_SLAB_HEIGHT_M, ROOM_COLOR), {
+          metalness: 0.03,
+          roughness: 0.85,
+        }),
+      );
     }
 
     for (const wall of footprints.walls ?? []) {
@@ -203,7 +220,12 @@ export function buildRouteShareScene(
       if (wall.storey_global_id != null && wall.storey_global_id !== segment.storeyId) continue;
       if (wallsAdded.has(wall.global_id)) continue;
       wallsAdded.add(wall.global_id);
-      scene.add(prism(wall.polygon, elevationM, WALL_HEIGHT_M, WALL_COLOR));
+      scene.add(
+        tuneMaterial(prism(wall.polygon, elevationM, WALL_HEIGHT_M, WALL_COLOR), {
+          metalness: 0.06,
+          roughness: 0.75,
+        }),
+      );
     }
 
     for (const door of footprints.doors ?? []) {
@@ -220,10 +242,20 @@ export function buildRouteShareScene(
       if (item.storey_global_id != null && item.storey_global_id !== segment.storeyId) continue;
       if (furnitureAdded.has(item.global_id)) continue;
       furnitureAdded.add(item.global_id);
-      scene.add(prism(item.polygon, elevationM, FURNITURE_HEIGHT_M, FURNITURE_COLOR));
+      scene.add(
+        tuneMaterial(prism(item.polygon, elevationM, FURNITURE_HEIGHT_M, FURNITURE_COLOR), {
+          metalness: 0.15,
+          roughness: 0.55,
+        }),
+      );
       for (const part of item.parts ?? []) {
         if (part.length >= 3) {
-          scene.add(prism(part, elevationM, FURNITURE_HEIGHT_M, FURNITURE_COLOR));
+          scene.add(
+            tuneMaterial(prism(part, elevationM, FURNITURE_HEIGHT_M, FURNITURE_COLOR), {
+              metalness: 0.15,
+              roughness: 0.55,
+            }),
+          );
         }
       }
     }
@@ -231,13 +263,6 @@ export function buildRouteShareScene(
     const tube = routeTube(segment.points, elevationM);
     if (tube) scene.add(tube);
   }
-
-  const first = segments[0]!;
-  const last = segments[segments.length - 1]!;
-  scene.add(marker(first.points[0]!, elevations.get(first.storeyId) ?? 0, START_COLOR));
-  scene.add(
-    marker(last.points[last.points.length - 1]!, elevations.get(last.storeyId) ?? 0, END_COLOR),
-  );
 
   return scene;
 }
