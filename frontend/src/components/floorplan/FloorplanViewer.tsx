@@ -16,6 +16,7 @@ import {
   LogOut,
   Maximize2,
   Network,
+  Ruler,
   Route as RouteIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -28,6 +29,7 @@ import {
 import { continuousPolylineForStorey, pointInPolygon, pointInSpace } from "@/lib/geometric-path";
 import { toDisplayGraph } from "@/lib/graph-layout";
 import type { ConnectivityGraph } from "@/types/graph";
+import { maxBuildingWalkMetres } from "@/lib/distance-heat-grid";
 import { buildStoreyNavmesh, regionAtPoint, type BuildingEvacuationLoadResult } from "@/lib/navmesh";
 import { computeBuildingEvacuationLoadAsync } from "@/lib/navmesh-worker-client";
 import type { FootprintsDocument, Point2D, SpaceFootprint, StairFootprint } from "@/types/footprints";
@@ -299,8 +301,8 @@ export function FloorplanViewer({ className }: { className?: string }) {
     setIngestOpen,
     // Shared with InferModelViewport for evacuation-load markers only —
     // storey filters are independent per pane.
-    showEvacuationLoad,
-    setShowEvacuationLoad,
+    evacuationOverlay,
+    setEvacuationOverlay,
   } = useViewport();
   const { viewerCameraPose, viewerModelBounds, viewerCoordInverse } = useViewerPose();
   const theme = useAppTheme();
@@ -812,8 +814,9 @@ export function FloorplanViewer({ className }: { className?: string }) {
   const [buildingEvacuationLoad, setBuildingEvacuationLoad] =
     useState<BuildingEvacuationLoadResult | null>(null);
 
+  const evacOn = evacuationOverlay !== "off";
   useEffect(() => {
-    if (!showEvacuationLoad || !allStoreyNavmeshes.length) {
+    if (!evacOn || !allStoreyNavmeshes.length) {
       setBuildingEvacuationLoad(null);
       setIsEvacuationLoadPending(false);
       return;
@@ -838,7 +841,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
     return () => {
       cancelled = true;
     };
-  }, [showEvacuationLoad, allStoreyNavmeshes, footprintsDocument, connectivityGraph, blockedPortalIds, blockedSpaceIds]);
+  }, [evacOn, allStoreyNavmeshes, footprintsDocument, connectivityGraph, blockedPortalIds, blockedSpaceIds]);
 
   // The floorplan pane only ever shows one storey's plan at a time, so
   // stair markers (which carry a storeyId, unlike real portals which are
@@ -860,8 +863,34 @@ export function FloorplanViewer({ className }: { className?: string }) {
       ),
       skippedSpaceIds: buildingEvacuationLoad.skippedSpaceIds.filter((id) => regionIdsHere.has(id)),
       regionDistanceToExit,
+      nodeDistanceToExit: buildingEvacuationLoad.nodeDistanceToExit,
+      regionOpenings: new Map(
+        [...buildingEvacuationLoad.regionOpenings].filter(([id]) => regionIdsHere.has(id)),
+      ),
     };
   }, [buildingEvacuationLoad, storeyNavmesh]);
+
+  // Green is 0 m on every floor. Red is the farthest painted walk anywhere
+  // in the building, so a level with no exit of its own is not stretched
+  // to red just because its own shortest and longest walks are close together.
+  const distanceScaleMetres = useMemo(() => {
+    if (evacuationOverlay !== "distance" || !buildingEvacuationLoad) return 0;
+    const storeys = allStoreyNavmeshes.map((mesh) => {
+      const openings: { x: number; y: number; metresToExit: number; spaceIds: string[] }[] = [];
+      for (const region of mesh.regions) {
+        const list = buildingEvacuationLoad.regionOpenings.get(region.spaceId);
+        if (!list) continue;
+        for (const opening of list) {
+          openings.push({ ...opening, spaceIds: [region.spaceId] });
+        }
+      }
+      return { regions: mesh.regions, openings };
+    });
+    return maxBuildingWalkMetres(storeys, {
+      unreachableSpaceIds: new Set(buildingEvacuationLoad.unreachableSpaceIds),
+      blockedSpaceIds,
+    });
+  }, [evacuationOverlay, buildingEvacuationLoad, allStoreyNavmeshes, blockedSpaceIds]);
 
   const storeyNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -989,7 +1018,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
   // the same way it already builds its own navmesh overlay from shared
   // footprints/graph state instead of receiving pre-built Three.js geometry.
   const evacuationLoadMarkersForViewer = useMemo(() => {
-    if (!buildingEvacuationLoad) return null;
+    if (!buildingEvacuationLoad || evacuationOverlay !== "traffic") return null;
     const markers: EvacuationLoadMarker[] = [];
     for (const [id, load] of buildingEvacuationLoad.portalLoad) {
       if (id.startsWith("vlink-evac:")) {
@@ -1014,7 +1043,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
       }
     }
     return markers;
-  }, [buildingEvacuationLoad, stairNodesById, portalInfoById]);
+  }, [buildingEvacuationLoad, evacuationOverlay, stairNodesById, portalInfoById]);
 
   useEffect(() => {
     setEvacuationLoadMarkers(evacuationLoadMarkersForViewer);
@@ -1717,23 +1746,57 @@ export function FloorplanViewer({ className }: { className?: string }) {
                   </div>
                   <button
                     type="button"
-                    aria-pressed={showEvacuationLoad}
-                    onClick={() => setShowEvacuationLoad(!showEvacuationLoad)}
+                    aria-pressed={evacuationOverlay === "traffic"}
+                    onClick={() =>
+                      setEvacuationOverlay(evacuationOverlay === "traffic" ? "off" : "traffic")
+                    }
                     className={cn(
                       GLASS,
                       "inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-[11px] transition-colors",
-                      showEvacuationLoad
+                      evacuationOverlay === "traffic"
                         ? "bg-muted text-foreground"
                         : "text-muted-foreground hover:bg-muted hover:text-foreground",
                     )}
-                    title="Simulate every room's route to its nearest exit and heat-map which doors carry the most traffic"
+                    title="Colour doors and stairs by how many rooms' nearest-exit paths pass through them"
                   >
                     <Flame
-                      className={cn("size-3.5", isEvacuationLoadPending && "animate-pulse")}
+                      className={cn(
+                        "size-3.5",
+                        evacuationOverlay === "traffic" && isEvacuationLoadPending && "animate-pulse",
+                      )}
                       aria-hidden
                     />
-                    Evacuation load
-                    {isEvacuationLoadPending ? (
+                    Traffic
+                    {evacuationOverlay === "traffic" && isEvacuationLoadPending ? (
+                      <span className="text-[10px] font-normal text-muted-foreground">
+                        computing…
+                      </span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={evacuationOverlay === "distance"}
+                    onClick={() =>
+                      setEvacuationOverlay(evacuationOverlay === "distance" ? "off" : "distance")
+                    }
+                    className={cn(
+                      GLASS,
+                      "inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-[11px] transition-colors",
+                      evacuationOverlay === "distance"
+                        ? "bg-muted text-foreground"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                    )}
+                    title="Colour each room by how far it is from the nearest building exit. Green is close, red is far."
+                  >
+                    <Ruler
+                      className={cn(
+                        "size-3.5",
+                        evacuationOverlay === "distance" && isEvacuationLoadPending && "animate-pulse",
+                      )}
+                      aria-hidden
+                    />
+                    Distance
+                    {evacuationOverlay === "distance" && isEvacuationLoadPending ? (
                       <span className="text-[10px] font-normal text-muted-foreground">
                         computing…
                       </span>
@@ -1800,7 +1863,9 @@ export function FloorplanViewer({ className }: { className?: string }) {
                     isExitRoute={isExitRoute}
                     blockedPortalIds={blockedPortalIds}
                     blockedSpaceIds={blockedSpaceIds}
+                    evacuationHeat={evacuationOverlay === "off" ? null : evacuationOverlay}
                     evacuationLoad={evacuationLoad ?? null}
+                    distanceScaleMetres={distanceScaleMetres}
                     doorsByGlobalId={doorsByGlobalId}
                     palette={palette}
                     selectedSpaces={selectedSpaces}
@@ -1911,7 +1976,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
             )}
 
             <div className="pointer-events-none absolute bottom-2 left-2 right-2 z-20 flex flex-col items-stretch gap-2">
-            {showEvacuationLoad && worstBottlenecks.length > 0 ? (
+            {evacuationOverlay === "traffic" && worstBottlenecks.length > 0 ? (
               <div className="flex justify-end">
               <div
                 className={cn(
@@ -1997,7 +2062,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
                           />
                           Region
                         </div>
-                        {showEvacuationLoad ? (
+                        {evacuationOverlay === "traffic" ? (
                           <>
                             <div className="flex items-center gap-1.5 text-foreground">
                               <span
@@ -2022,6 +2087,25 @@ export function FloorplanViewer({ className }: { className?: string }) {
                                 Stair/lift landing (square)
                               </div>
                             ) : null}
+                          </>
+                        ) : evacuationOverlay === "distance" ? (
+                          <>
+                            <div className="flex items-center gap-1.5 text-foreground">
+                              <span
+                                className="inline-block size-2 shrink-0 rounded-full"
+                                style={{ background: evacuationHeatColor(0.1) }}
+                              />
+                              0 m to an exit
+                            </div>
+                            <div className="flex items-center gap-1.5 text-foreground">
+                              <span
+                                className="inline-block size-3 shrink-0 rounded-full"
+                                style={{ background: evacuationHeatColor(1) }}
+                              />
+                              {distanceScaleMetres > 0
+                                ? `Longest walk in the building (${Math.round(distanceScaleMetres)} m)`
+                                : "Longest walk in the building"}
+                            </div>
                           </>
                         ) : (
                           <>

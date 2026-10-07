@@ -136,7 +136,7 @@ function InferModelViewportImpl({
     pendingIfc,
     setViewerStatus,
     setIngestOpen,
-    showEvacuationLoad,
+    evacuationOverlay,
   } = useViewport();
   const {
     setViewerCameraPose,
@@ -636,7 +636,7 @@ function InferModelViewportImpl({
     const runtime = runtimeRef.current;
     if (!engineReady || !runtime) return;
 
-    if (!showEvacuationLoad || !evacuationLoadMarkers?.length || !footprintsDocument) {
+    if (evacuationOverlay !== "traffic" || !evacuationLoadMarkers?.length || !footprintsDocument) {
       runtime.setEvacuationMarkers(null);
       return;
     }
@@ -709,7 +709,7 @@ function InferModelViewportImpl({
     runtime.setEvacuationMarkers(markers3D);
   }, [
     engineReady,
-    showEvacuationLoad,
+    evacuationOverlay,
     evacuationLoadMarkers,
     viewerStoreyId,
     footprintsDocument,

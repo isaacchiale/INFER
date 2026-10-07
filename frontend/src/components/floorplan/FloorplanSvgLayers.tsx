@@ -1,5 +1,6 @@
 import { memo, useId, useMemo } from "react";
 import { buildDoorGlyph } from "@/lib/door-symbol";
+import { buildDistanceHeatGrid, DISTANCE_CIRCLE_RADIUS_M } from "@/lib/distance-heat-grid";
 import { renderEvacuationHeatTextureDataUrl, type HeatSample } from "@/lib/evacuation-heat-texture";
 import { smoothPolylinePathD, type Point2 } from "@/lib/floorplan-camera";
 import type {
@@ -424,8 +425,15 @@ export type FloorplanSvgLayersProps = {
   isExitRoute: boolean;
   blockedPortalIds: ReadonlySet<string>;
   blockedSpaceIds: ReadonlySet<string>;
-  /** Door/stair traffic overlay. When set, portalLoad paints as a heatmap around those points (clipped to rooms). Portal/stair markers keep their kind color. Null/omitted is the normal navmesh look. */
+  /** Which heat to paint. `traffic` is door/stair load. `distance` is room distance to the nearest exit. Null leaves the normal navmesh look. Never both. */
+  evacuationHeat?: "traffic" | "distance" | null;
+  /** Door/stair traffic numbers and room distances. Heat is chosen by `evacuationHeat`. */
   evacuationLoad?: EvacuationLoadResult | null;
+  /**
+   * Metres that paint as red. 0 m is always green. This is the longest walk
+   * in the building; when it is missing, the floor falls back to its own longest walk.
+   */
+  distanceScaleMetres?: number;
   doorsByGlobalId: Map<string, DoorPortal>;
   palette: FloorplanPalette;
   selectedSpaces: SpaceFootprint[];
@@ -473,7 +481,9 @@ function FloorplanSvgLayersImpl({
   isExitRoute,
   blockedPortalIds,
   blockedSpaceIds,
+  evacuationHeat = null,
   evacuationLoad,
+  distanceScaleMetres = 0,
   doorsByGlobalId,
   palette,
   selectedSpaces,
@@ -492,7 +502,7 @@ function FloorplanSvgLayersImpl({
   selectedStroke,
 }: FloorplanSvgLayersProps) {
   // Scoped so two mounted instances (however unlikely today) never collide
-  // on the same clipPath id — url(#id) resolves to the first DOM match.
+  // on the same mask id — url(#id) resolves to the first DOM match.
   // useId()'s colons are valid in a url(#...) fragment reference, but
   // stripped anyway to sidestep any doubt rather than rely on that.
   const heatClipId = `evac-heat-clip-${useId().replace(/[^a-zA-Z0-9-]/g, "")}`;
@@ -503,22 +513,12 @@ function FloorplanSvgLayersImpl({
   const unreachableSpaceIds = evacuationLoad?.unreachableSpaceIds ?? null;
   const unreachableSet = unreachableSpaceIds ? new Set(unreachableSpaceIds) : null;
 
-  // Heatmap is door/stair congestion only (`portalLoad`), not room
-  // distance-to-exit — mixing those on one scale made far-room corners
-  // look like chokepoints. Unreachable rooms stay a dashed hazard outline
-  // (same as excluded spaces); hover still shows metres to the nearest exit.
-  // Blob radius is sized from typical room span so a busy door reads as a
-  // pocket in the rooms it serves. Exterior exits sit on the wall, so samples
-  // are nudged inside and the clip includes a halo at the door. Recomputed
-  // when load/regions/theme change, not on pan/zoom.
+  // Traffic is a blurred field around doors and stairs. Distance measures
+  // a 1 m walk inside each room, then paints that as overlapping circles
+  // clipped to the room (see distance-heat-grid.ts). An axis-aligned grid
+  // painted directly looks like squares once the plan is rotated.
   const evacuationHeatTexture = useMemo(() => {
-    if (!storeyNavmesh || !evacuationLoad) return null;
-    const loadMap = evacuationLoad.portalLoad;
-    if (!loadMap?.size) return null;
-
-    let maxLoad = 0;
-    for (const v of loadMap.values()) if (v > maxLoad) maxLoad = v;
-    if (maxLoad <= 0) return null;
+    if (!storeyNavmesh || !evacuationLoad || evacuationHeat !== "traffic") return null;
 
     const roomSpans = storeyNavmesh.regions
       .map((r) => Math.sqrt(polygonAreaForBlobSizing(r.polygon)))
@@ -541,20 +541,25 @@ function FloorplanSvgLayersImpl({
       if (y > maxY) maxY = y;
     };
 
-    for (const p of storeyNavmesh.portals) {
-      const load = loadMap.get(p.id) ?? 0;
-      if (load <= 0) continue;
-      clipHalos.push({ x: p.point.x, y: p.point.y, r: blobRadius });
-      const sample = p.spaceB
-        ? p.point
-        : insetTowardRegion(p.point, p.spaceA, storeyNavmesh.regions, blobRadius * 0.75);
-      addSample(sample.x, sample.y, load / maxLoad);
-    }
-    for (const s of evacuationLoad.stairNodes) {
-      const load = loadMap.get(s.id) ?? 0;
-      if (load <= 0) continue;
-      clipHalos.push({ x: s.point.x, y: s.point.y, r: blobRadius });
-      addSample(s.point.x, s.point.y, load / maxLoad);
+    const loadMap = evacuationLoad.portalLoad;
+    let maxLoad = 0;
+    for (const v of loadMap.values()) if (v > maxLoad) maxLoad = v;
+    if (maxLoad > 0) {
+      for (const p of storeyNavmesh.portals) {
+        const load = loadMap.get(p.id) ?? 0;
+        if (load <= 0) continue;
+        clipHalos.push({ x: p.point.x, y: p.point.y, r: blobRadius });
+        const sample = p.spaceB
+          ? p.point
+          : insetTowardRegion(p.point, p.spaceA, storeyNavmesh.regions, blobRadius * 0.75);
+        addSample(sample.x, sample.y, load / maxLoad);
+      }
+      for (const s of evacuationLoad.stairNodes) {
+        const load = loadMap.get(s.id) ?? 0;
+        if (load <= 0) continue;
+        clipHalos.push({ x: s.point.x, y: s.point.y, r: blobRadius });
+        addSample(s.point.x, s.point.y, load / maxLoad);
+      }
     }
     if (samples.length === 0 || !Number.isFinite(minX)) return null;
 
@@ -562,7 +567,49 @@ function FloorplanSvgLayersImpl({
     const bounds = { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
     const dataUrl = renderEvacuationHeatTextureDataUrl(samples, bounds, { blobRadius });
     return dataUrl ? { dataUrl, bounds, clipHalos } : null;
-  }, [storeyNavmesh, evacuationLoad, palette]);
+  }, [storeyNavmesh, evacuationLoad, evacuationHeat, palette]);
+
+  const distanceHeatTexture = useMemo(() => {
+    if (evacuationHeat !== "distance" || !storeyNavmesh || !evacuationLoad) return null;
+    const regionOpenings = evacuationLoad.regionOpenings;
+    if (!regionOpenings) return null;
+    const openings: { x: number; y: number; metresToExit: number; spaceIds: string[] }[] = [];
+    for (const [spaceId, list] of regionOpenings) {
+      for (const o of list) openings.push({ ...o, spaceIds: [spaceId] });
+    }
+    const grid = buildDistanceHeatGrid(storeyNavmesh.regions, openings, {
+      unreachableSpaceIds: new Set(evacuationLoad.unreachableSpaceIds),
+      blockedSpaceIds,
+    });
+    if (!grid || grid.circles.length === 0) return null;
+    const circles = grid.circles;
+    let floorMax = 0;
+    for (const c of circles) if (c.metres > floorMax) floorMax = c.metres;
+    // 0 m is green. Red is the longest walk in the building, passed in from
+    // the viewer. Without that, fall back to this floor's own longest walk.
+    const scale = distanceScaleMetres > 0 ? distanceScaleMetres : floorMax;
+    const samples: HeatSample[] = circles.map((c) => ({
+      x: c.x,
+      y: c.y,
+      value: scale > 0 ? Math.min(1, c.metres / scale) : 0,
+    }));
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of samples) {
+      if (s.x < minX) minX = s.x;
+      if (s.y < minY) minY = s.y;
+      if (s.x > maxX) maxX = s.x;
+      if (s.y > maxY) maxY = s.y;
+    }
+    const blobRadius = DISTANCE_CIRCLE_RADIUS_M;
+    const pad = blobRadius * 3;
+    const bounds = { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
+    const dataUrl = renderEvacuationHeatTextureDataUrl(samples, bounds, { blobRadius, maxTexturePx: 420 });
+    if (!dataUrl) return null;
+    return { dataUrl, bounds, sampleMetres: grid.sampleMetres };
+  }, [evacuationHeat, storeyNavmesh, evacuationLoad, blockedSpaceIds, palette, distanceScaleMetres]);
 
   return (
     <>
@@ -733,25 +780,48 @@ function FloorplanSvgLayersImpl({
         </>
       ) : (
         <>
-          {evacuationHeatTexture ? (
+          {evacuationHeatTexture || distanceHeatTexture ? (
             <>
               <defs>
-                <clipPath id={heatClipId}>
+                {/* A mask, not a clipPath: Chrome merges clipPath children
+                    into one path, and at IFC plan coordinates (~900 000 m)
+                    touching room outlines drop out of that merge, leaving
+                    whole rooms black. A mask paints each outline on its own. */}
+                <mask
+                  id={heatClipId}
+                  maskUnits="userSpaceOnUse"
+                  x={(evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minX}
+                  y={(evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minY}
+                  width={
+                    (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.maxX -
+                    (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minX
+                  }
+                  height={
+                    (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.maxY -
+                    (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minY
+                  }
+                >
                   {storeyNavmesh?.regions.map((r: NavmeshRegion) => (
-                    <path key={r.spaceId} d={spacePathD(r.polygon, r.holes)} fillRule="evenodd" />
+                    <path key={r.spaceId} d={spacePathD(r.polygon, r.holes)} fillRule="evenodd" fill="white" />
                   ))}
-                  {evacuationHeatTexture.clipHalos.map((h, i) => (
-                    <circle key={`halo:${i}`} cx={h.x} cy={h.y} r={h.r} />
+                  {evacuationHeatTexture?.clipHalos.map((h, i) => (
+                    <circle key={`halo:${i}`} cx={h.x} cy={h.y} r={h.r} fill="white" />
                   ))}
-                </clipPath>
+                </mask>
               </defs>
               <image
-                href={evacuationHeatTexture.dataUrl}
-                x={evacuationHeatTexture.bounds.minX}
-                y={evacuationHeatTexture.bounds.minY}
-                width={evacuationHeatTexture.bounds.maxX - evacuationHeatTexture.bounds.minX}
-                height={evacuationHeatTexture.bounds.maxY - evacuationHeatTexture.bounds.minY}
-                clipPath={`url(#${heatClipId})`}
+                href={(evacuationHeatTexture ?? distanceHeatTexture)!.dataUrl}
+                x={(evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minX}
+                y={(evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minY}
+                width={
+                  (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.maxX -
+                  (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minX
+                }
+                height={
+                  (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.maxY -
+                  (evacuationHeatTexture ?? distanceHeatTexture)!.bounds.minY
+                }
+                mask={`url(#${heatClipId})`}
                 preserveAspectRatio="none"
                 className="pointer-events-none"
               />
@@ -764,12 +834,11 @@ function FloorplanSvgLayersImpl({
             // continuous field — see evacuation-heat-texture.ts); a flat
             // per-polygon fill here reads as coloring shapes in, not a
             // heatmap, which is exactly the look this replaced. This path
-            // is now just outline + label + hit-target, with a faint wash
-            // only when there's no heat data to show (normal navmesh view).
-            // Unreachable still gets a dashed hazard stroke — the texture
-            // no longer paints those rooms as "hottest".
+            // is outline + label + hit-target, with a faint wash only when
+            // there's no heat texture (normal navmesh view). Unreachable
+            // rooms keep a dashed hazard stroke on top of the distance field.
             const isUnreachable = unreachableSet?.has(r.spaceId) ?? false;
-            const distance = regionDistanceToExit?.get(r.spaceId);
+            const distance = distanceHeatTexture?.sampleMetres.get(r.spaceId) ?? regionDistanceToExit?.get(r.spaceId);
             const title = blocked
               ? `${r.name || r.spaceId} — blocked · double-click to unblock`
               : isUnreachable
@@ -786,11 +855,13 @@ function FloorplanSvgLayersImpl({
                   fill={
                     blocked
                       ? PORTAL_COLORS.blocked
-                      : evacuationHeatTexture
-                        ? "transparent"
-                        : "rgba(148,163,184,0.35)"
+                      : isUnreachable && distanceHeatTexture
+                        ? evacuationHeatColor(1)
+                        : evacuationHeatTexture || distanceHeatTexture
+                          ? "transparent"
+                          : "rgba(148,163,184,0.35)"
                   }
-                  fillOpacity={blocked ? 0.1 : undefined}
+                  fillOpacity={blocked ? 0.1 : isUnreachable && distanceHeatTexture ? 0.82 : undefined}
                   fillRule="evenodd"
                   stroke={blocked ? "#0f172a" : isUnreachable ? "var(--hazard)" : "#64748b"}
                   strokeWidth={roomStroke}

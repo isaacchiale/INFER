@@ -49,6 +49,8 @@ export type NavmeshRoute = {
    * their own navmesh overlay from shared footprints/graph state rather than
    * one pane pushing the other's computed Three.js geometry.
    */
+export type EvacuationOverlay = "off" | "traffic" | "distance";
+
 export type EvacuationLoadMarker = {
   id: string;
   storeyId: string;
@@ -74,9 +76,13 @@ interface ViewportState {
   /** User picked a level in a viewer — clears focus so an off-level glow does not linger. */
   selectViewedStorey: (id: string | "all") => void;
 
-  /** Evacuation-load heat map toggle — shared so the 3D pane's markers (see EvacuationLoadMarker) turn on with the same control as the floorplan's. */
-  showEvacuationLoad: boolean;
-  setShowEvacuationLoad: (v: boolean) => void;
+  /**
+   * Plan heat overlay. `traffic` is door/stair congestion (and the 3D sprites).
+   * `distance` colours rooms by walking distance to the nearest building exit.
+   * `off` is neither. The two overlays are never drawn together.
+   */
+  evacuationOverlay: EvacuationOverlay;
+  setEvacuationOverlay: (mode: EvacuationOverlay) => void;
 
   selectedElementIds: string[];
   selectElement: (id: string | null) => void;
@@ -239,7 +245,7 @@ function ViewportProvider({ children }: { children: ReactNode }) {
       return id;
     });
   }, []);
-  const [showEvacuationLoad, setShowEvacuationLoad] = useState(false);
+  const [evacuationOverlay, setEvacuationOverlay] = useState<EvacuationOverlay>("off");
   const [selectedElementIds, setSelectedElementIds] = useState<string[]>([]);
   const [focusedElementId, setFocusedElementId] = useState<string | null>(null);
   const [controlPanelOpen, setControlPanelOpen] = useState(false);
@@ -290,8 +296,8 @@ function ViewportProvider({ children }: { children: ReactNode }) {
       activeStoreyId,
       setActiveStoreyId,
       selectViewedStorey,
-      showEvacuationLoad,
-      setShowEvacuationLoad,
+      evacuationOverlay,
+      setEvacuationOverlay,
       selectedElementIds,
       selectElement,
       setSelectedElementIds,
@@ -311,7 +317,7 @@ function ViewportProvider({ children }: { children: ReactNode }) {
     [
       activeStoreyId,
       selectViewedStorey,
-      showEvacuationLoad,
+      evacuationOverlay,
       selectedElementIds,
       selectElement,
       focusedElementId,

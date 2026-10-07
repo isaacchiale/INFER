@@ -1372,7 +1372,7 @@ export type EvacuationLoadResult = {
    * treated as valid exits here), so a caller rendering `portalLoad` needs
    * their positions from here to draw them, distinctly from real doors.
    */
-  stairNodes: { id: string; point: Point2D }[];
+  stairNodes: { id: string; point: Point2D; spaceId?: string }[];
   /**
    * Real walking-distance (metres) from each region's interior point to the
    * nearest exit — see {@link BuildingEvacuationLoadResult.regionDistanceToExit}.
@@ -1381,7 +1381,18 @@ export type EvacuationLoadResult = {
    * computeBuildingEvacuationLoad's result down to one storey does.
    */
   regionDistanceToExit?: Map<string, number>;
+  /**
+   * Metres from each portal / stair node to the nearest building exit
+   * (the Dijkstra g-score). The distance overlay samples a 1 m grid from
+   * these, instead of painting one colour for the whole room.
+   */
+  nodeDistanceToExit?: Map<string, number>;
+  /** See {@link BuildingEvacuationLoadResult.regionOpenings}. */
+  regionOpenings?: Map<string, RegionOpening[]>;
 };
+
+/** A door/opening/stair landing a room can leave through, with that node's distance on to an exit. */
+export type RegionOpening = { x: number; y: number; metresToExit: number };
 
 /**
  * Rough occupant-count proxy for a room, used to weight its contribution to
@@ -2011,7 +2022,18 @@ export type BuildingEvacuationLoadResult = {
    */
   regionDistanceToExit: Map<string, number>;
   /** Stair/lift nodes considered, across every storey — a caller renders them per-storey using `storeyId`. */
-  stairNodes: { id: string; storeyId: string; point: Point2D }[];
+  stairNodes: { id: string; storeyId: string; point: Point2D; spaceId: string }[];
+  /**
+   * Metres from each portal / stair node id to the nearest building exit.
+   * Exits are 0. Nodes with no path are absent.
+   */
+  nodeDistanceToExit: Map<string, number>;
+  /**
+   * Per room, the same bordering nodes the search compared to pick
+   * `regionDistanceToExit`, keeping only those with a path out. The distance
+   * overlay walks from these, so every room with a distance has a source.
+   */
+  regionOpenings: Map<string, RegionOpening[]>;
 };
 
 /**
@@ -2088,7 +2110,7 @@ export function computeBuildingEvacuationLoad(
     }
   }
 
-  const stairNodesOut: { id: string; storeyId: string; point: Point2D }[] = [];
+  const stairNodesOut: { id: string; storeyId: string; point: Point2D; spaceId: string }[] = [];
   const connectorNodeIdsByLink = new Map<string, string[]>();
   if (footprints && connectivityGraph) {
     const connectorsByLink = buildVerticalConnectors(connectivityGraph, footprints);
@@ -2100,7 +2122,7 @@ export function computeBuildingEvacuationLoad(
         if (opts.blockedSpaceIds?.has(c.spaceId)) continue;
         const id = `vlink-evac:${connectorKey}`;
         nodes.set(id, { id, storeyId: c.storeyId, point: c.point, regions: [c.spaceId] });
-        stairNodesOut.push({ id, storeyId: c.storeyId, point: c.point });
+        stairNodesOut.push({ id, storeyId: c.storeyId, point: c.point, spaceId: c.spaceId });
         const list = connectorNodeIdsByLink.get(linkId) ?? [];
         list.push(id);
         connectorNodeIdsByLink.set(linkId, list);
@@ -2188,7 +2210,15 @@ export function computeBuildingEvacuationLoad(
         if (!opts.blockedSpaceIds?.has(region.spaceId)) unreachableSpaceIds.push(region.spaceId);
       }
     }
-    return { portalLoad, unreachableSpaceIds, skippedSpaceIds, regionDistanceToExit, stairNodes: [] };
+    return {
+      portalLoad,
+      unreachableSpaceIds,
+      skippedSpaceIds,
+      regionDistanceToExit,
+      stairNodes: [],
+      nodeDistanceToExit: new Map(),
+      regionOpenings: new Map(),
+    };
   }
   const closed = new Set<string>();
   while (open.size) {
@@ -2208,9 +2238,16 @@ export function computeBuildingEvacuationLoad(
   // Each region picks whichever of its own bordering nodes gets it to an
   // exit cheapest — the local "walk to the door" cost plus that node's
   // already-known distance to the nearest exit.
+  const regionOpenings = new Map<string, RegionOpening[]>();
   for (const mesh of meshes) {
     for (const region of mesh.regions) {
       if (opts.blockedSpaceIds?.has(region.spaceId)) continue;
+      const reachable: RegionOpening[] = [];
+      for (const node of nodesByRegion.get(region.spaceId) ?? []) {
+        const g = gScore.get(node.id);
+        if (g != null) reachable.push({ x: node.point.x, y: node.point.y, metresToExit: g });
+      }
+      if (reachable.length) regionOpenings.set(region.spaceId, reachable);
       const start = interiorPointForRegion(region);
       if (!start) {
         skippedSpaceIds.push(region.spaceId);
@@ -2250,7 +2287,15 @@ export function computeBuildingEvacuationLoad(
     }
   }
 
-  return { portalLoad, unreachableSpaceIds, skippedSpaceIds, regionDistanceToExit, stairNodes: stairNodesOut };
+  return {
+    portalLoad,
+    unreachableSpaceIds,
+    skippedSpaceIds,
+    regionDistanceToExit,
+    stairNodes: stairNodesOut,
+    nodeDistanceToExit: gScore,
+    regionOpenings,
+  };
 }
 
 /** Distance from point to polyline (for right-click hit testing). */
