@@ -14,7 +14,7 @@ from app.schemas.entities import (
 from app.services.graph import _gid as _global_id
 from app.services.graph import _name as _name_of
 from app.services.graph import _storey_gid
-from app.services.ifc_units import length_to_metres
+from app.services.ifc_units import storey_elevation_metres
 
 EXIT_MARKERS = ("exit", "evac", "fire escape", "emergency")
 
@@ -32,14 +32,11 @@ def extract_entities(model_id: str, ifc_file_path: str) -> EntitiesExtract:
 
     storeys: list[StoreyEntity] = []
     for storey in ifc.by_type("IfcBuildingStorey"):
-        elevation = getattr(storey, "Elevation", None)
         storeys.append(
             StoreyEntity(
                 global_id=_global_id(storey),
                 name=_name_of(storey),
-                elevation=length_to_metres(
-                    ifc, float(elevation) if elevation is not None else None
-                ),
+                elevation=storey_elevation_metres(ifc, storey),
             )
         )
 

@@ -20,7 +20,9 @@ Method (spaces / furniture):
    floor (see `_WALK_BAND_*`) is dropped — ceiling fixtures must not appear
    on the plan or block routing.
 
-Stairs stay on convex hull / bbox for plan overlay (v1).
+Stairs stay on convex hull / bbox for plan overlay (v1), and also carry a
+bottom→top `walk_path` (WalkingLine when authored, else tread-slice mesh
+centreline) so the 3D route tube can follow half-turns and spirals visually.
 Door portals use mesh plan hull (thin rectangle + facing normal) when possible,
 else ObjectPlacement axes / OverallWidth×OverallDepth, else a point only.
 """
@@ -46,13 +48,15 @@ from app.schemas.footprints import (
     FurnitureFootprint,
     OpeningPortal,
     Point2D,
+    Point3D,
     SpaceFootprint,
     StairFootprint,
     StoreyFootprintMeta,
     WallFootprint,
 )
 from app.services.graph import _gid, _name, _storey_gid
-from app.services.ifc_units import length_to_metres
+from app.services.ifc_units import length_to_metres, storey_elevation_metres
+from app.services.stair_walkline import StairHints, derive_walkline
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,9 @@ _SIMPLIFY_EPS_M = 0.05
 # frames, and other near-zero-footprint items that would clutter the local
 # pathfinding obstacle set without ever actually blocking a walkable route.
 _MIN_FURNITURE_AREA_M2 = 0.05
+# Railings are thin in plan; allow a lower area so a 3 m × 40 mm guardrail
+# still becomes a nav obstacle.
+_MIN_RAILING_AREA_M2 = 0.01
 # Person-height band above the storey's finished-floor elevation. Only
 # furniture whose mesh (or placement prism) intersects this band is kept as
 # a plan/nav obstacle — ceiling lights, sprinklers, and other overhead
@@ -466,11 +473,15 @@ def _horizontal_z_slabs(
     min_nz_ratio: float = 0.85,
     z_ndigits: int = 1,
 ) -> list[list[tuple[int, int, int]]]:
-    """Horizontal faces grouped by mean Z (decimetre buckets).
+    """Horizontal faces grouped by mean Z (``z_ndigits`` decimal buckets).
 
-    Up vs down is the wrong split for occupancy: exporters often wind both
-    the top and bottom of a box with the same normal sign, so putting them
-    in one edge-count pass cancels every plan edge. Separate Z slabs keep
+    Default ``z_ndigits=1`` is decimetre buckets. Furniture occupancy uses
+    centimetre buckets (``z_ndigits=2``): a ~2 cm desk top and underside
+    often round into the same decimetre, and a single edge-count pass then
+    cancels every plan edge.
+
+    Up vs down alone is also the wrong split: exporters often wind both the
+    top and bottom of a box with the same normal sign. Separate Z slabs keep
     the desk top, the desk underside, and a privacy-screen cap as their own
     rings; duplicates are dropped later.
     """
@@ -1135,6 +1146,963 @@ def _stair_xy_points(index: dict[str, _MeshData], stair, aggregated_parts: dict)
     return _unique_xy(points)
 
 
+def _stair_mesh_verts_faces(
+    index: dict[str, _MeshData], stair, aggregated_parts: dict
+) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    """Concatenate tessellated verts/faces for a stair and its walkable parts.
+
+    Railings are skipped: handrail tops sit ~1 m above the treads and would
+    lift the climb past the top landing.
+    """
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int]] = []
+    for el in (stair, *aggregated_parts.get(stair, ())):
+        if el.is_a("IfcRailing"):
+            continue
+        v, f = _mesh_verts_faces(index, el)
+        if not v or not f:
+            continue
+        base = len(verts)
+        verts.extend(v)
+        faces.extend((a + base, b + base, c + base) for a, b, c in f)
+    return verts, faces
+
+
+def _upward_face_centroids(
+    verts: list[tuple[float, float, float]],
+    faces: list[tuple[int, int, int]],
+    up_dot: float,
+    min_area_m2: float = 0.0,
+) -> list[tuple[float, float, float, float]]:
+    """Upward triangle centroids as ``(x, y, z, area_m2)``."""
+    out: list[tuple[float, float, float, float]] = []
+    for a, b, c in faces:
+        try:
+            p0 = verts[a]
+            p1 = verts[b]
+            p2 = verts[c]
+        except IndexError:
+            continue
+        ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        vx, vy, vz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        nn = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nn < 1e-9 or (nz / nn) < up_dot:
+            continue
+        area = 0.5 * nn
+        # Skip hairline railing/stringer caps that pull the climb off the tread.
+        if min_area_m2 > 0.0 and area < min_area_m2:
+            continue
+        out.append(
+            (
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+                area,
+            )
+        )
+    return out
+
+
+def _mean_point(
+    pts: list[tuple[float, float, float]],
+) -> tuple[float, float, float]:
+    n = len(pts)
+    return (
+        sum(p[0] for p in pts) / n,
+        sum(p[1] for p in pts) / n,
+        sum(p[2] for p in pts) / n,
+    )
+
+
+def _area_weighted_mean_point(
+    pts: list[tuple[float, float, float, float]],
+) -> tuple[float, float, float]:
+    """Centroid weighted by triangle area — true tread centre, not rail-edge bias."""
+    wsum = sum(max(p[3], 0.0) for p in pts)
+    if wsum < 1e-12:
+        return _mean_point([(p[0], p[1], p[2]) for p in pts])
+    return (
+        sum(p[0] * p[3] for p in pts) / wsum,
+        sum(p[1] * p[3] for p in pts) / wsum,
+        sum(p[2] * p[3] for p in pts) / wsum,
+    )
+
+
+def _xy_cluster_centroids(
+    pts: list[tuple[float, float, float]],
+    cell_m: float,
+) -> list[tuple[float, float, float]]:
+    """Grid-cluster points in XY; return each cell's 3D centroid (for one Z band)."""
+    if not pts:
+        return []
+    buckets: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
+    inv = 1.0 / max(cell_m, 1e-6)
+    for p in pts:
+        buckets[(int(math.floor(p[0] * inv)), int(math.floor(p[1] * inv)))].append(p)
+    cents: list[tuple[float, float, float]] = []
+    for group in buckets.values():
+        n = len(group)
+        if n < 1:
+            continue
+        cents.append(
+            (
+                sum(p[0] for p in group) / n,
+                sum(p[1] for p in group) / n,
+                sum(p[2] for p in group) / n,
+            )
+        )
+    return cents
+
+
+def _densify_climb(
+    path: list[tuple[float, float, float]],
+    max_step_m: float = 0.35,
+    max_plan_jump_m: float = 1.2,
+) -> list[tuple[float, float, float]]:
+    """Insert samples so consecutive 3D steps stay short (smoother tube climb).
+
+    Skips densifying across large plan jumps (half-turn arm switches) — filling
+    those would draw the tube through the void between flights.
+    """
+    if len(path) < 2:
+        return path
+    out: list[tuple[float, float, float]] = [path[0]]
+    for nxt in path[1:]:
+        prev = out[-1]
+        dx, dy, dz = nxt[0] - prev[0], nxt[1] - prev[1], nxt[2] - prev[2]
+        plan = math.hypot(dx, dy)
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if plan > max_plan_jump_m or dist <= max_step_m or dist < 1e-9:
+            out.append(nxt)
+            continue
+        n = max(2, int(math.ceil(dist / max_step_m)))
+        for i in range(1, n + 1):
+            t = i / n
+            out.append((prev[0] + dx * t, prev[1] + dy * t, prev[2] + dz * t))
+    return out
+
+
+def _plan_unit(
+    a: tuple[float, float, float], b: tuple[float, float, float]
+) -> tuple[float, float] | None:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-4:
+        return None
+    return dx / length, dy / length
+
+
+def _split_on_chord_deviation(
+    path: list[tuple[float, float, float]],
+    a: int,
+    b: int,
+    tol_m: float,
+    splits: set[int],
+) -> None:
+    """Douglas–Peucker in plan: split [a, b] wherever a sample leaves the chord."""
+    if b - a < 2:
+        return
+    x0, y0 = path[a][0], path[a][1]
+    x1, y1 = path[b][0], path[b][1]
+    worst_i: int | None = None
+    worst_d = tol_m
+    for i in range(a + 1, b):
+        d = _dist_point_to_segment(path[i][0], path[i][1], x0, y0, x1, y1)
+        if d > worst_d:
+            worst_i, worst_d = i, d
+    if worst_i is None:
+        return
+    splits.add(worst_i)
+    _split_on_chord_deviation(path, a, worst_i, tol_m, splits)
+    _split_on_chord_deviation(path, worst_i, b, tol_m, splits)
+
+
+def _smooth_flight_centreline(
+    path: list[tuple[float, float, float]],
+    *,
+    max_turn_rad: float = math.radians(50),
+    max_plan_step_m: float = 1.0,
+    max_chord_dev_m: float = 0.3,
+    min_run: int = 4,
+) -> list[tuple[float, float, float]]:
+    """Straighten XY along each near-collinear climb run; keep Z and U-corners.
+
+    ``mesh_tread_slices`` picks can wobble laterally between Z bins (rail
+    scraps, uneven triangulation). Projecting each flight onto its endpoint
+    chord — parameterized by Z on climbs, by along-run arc on flat landings —
+    keeps the tube on the tread centreline without CatmullRom overshoot at
+    half-turn corners.
+
+    Runs break on sharp plan turns, large plan jumps (half-turn arm switches),
+    or any sample more than ``max_chord_dev_m`` off its run chord. The last
+    catches landings that turn gradually over several Z bins (each step under
+    ``max_turn_rad``) — without it a three-run stair is projected straight
+    across the well.
+    """
+    n = len(path)
+    if n < min_run:
+        return path
+
+    # Split indices: start of each run. Endpoints of the path always split.
+    splits = {0, n - 1}
+    prev_h: tuple[float, float] | None = None
+    for i in range(1, n):
+        step = math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1])
+        if step > max_plan_step_m:
+            # Arm switch / landing teleport — do not bridge the gap.
+            splits.add(i - 1)
+            splits.add(i)
+            prev_h = None
+            continue
+        h = _plan_unit(path[i - 1], path[i])
+        if h is None:
+            continue
+        if prev_h is not None:
+            dot = max(-1.0, min(1.0, prev_h[0] * h[0] + prev_h[1] * h[1]))
+            if math.acos(dot) > max_turn_rad:
+                splits.add(i - 1)
+        prev_h = h
+
+    for a, b in zip(sorted(splits), sorted(splits)[1:]):
+        _split_on_chord_deviation(path, a, b, max_chord_dev_m, splits)
+
+    marks = sorted(splits)
+    out = list(path)
+    for a, b in zip(marks, marks[1:]):
+        if b - a + 1 < min_run:
+            continue
+        x0, y0, z0 = path[a]
+        x1, y1, z1 = path[b]
+        plan = math.hypot(x1 - x0, y1 - y0)
+        if plan < 0.2:
+            continue
+        dz = z1 - z0
+        # Cumulative plan length along the raw run (for flat landings).
+        cum = [0.0]
+        for i in range(a + 1, b + 1):
+            cum.append(
+                cum[-1]
+                + math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1])
+            )
+        total = cum[-1]
+        for k, i in enumerate(range(a + 1, b)):
+            if abs(dz) > 0.12:
+                t = (path[i][2] - z0) / dz
+            elif total > 1e-6:
+                t = cum[k + 1] / total
+            else:
+                continue
+            t = max(0.0, min(1.0, t))
+            out[i] = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, path[i][2])
+    return out
+
+
+# Only look for U-completion inside this band below the path's top Z. A
+# mid-landing on a half-turn sits ~1–1.5 m below the upper floor — treating it
+# as "done" dropped the second flight on Nordic / similar assembled stairs and
+# left pinWalkTips with a vertical stub through the void.
+_U_TRIM_TOP_BAND_M = 0.85
+
+
+def _trim_completed_u_turn(
+    path: list[tuple[float, float, float]],
+) -> list[tuple[float, float, float]]:
+    """Drop the suffix after a half-turn has returned to the start landing side.
+
+    Allplan (and similar) stair meshes often span into the floor above, so
+    continuity keeps climbing on railing / next-flight faces and walks back up
+    the second flight. Once the path has gone far in both plan axes and then
+    returned near the start on one axis while staying far on the other, the U
+    is done — even when the stair footprint is nearly square.
+
+    We keep the **closest** approach to the start side (the real landing), not
+    the first touch of the near-band — otherwise the climb stops a few steps
+    short of the upper floor.
+
+    Candidates are restricted to the top ~0.85 m of the climb so a mid-landing
+    (same plan pattern, still a full flight below) cannot trigger the cut.
+    """
+    if len(path) < 6:
+        return path
+    x0, y0 = path[0][0], path[0][1]
+    max_dx = max(abs(p[0] - x0) for p in path)
+    max_dy = max(abs(p[1] - y0) for p in path)
+    if max(max_dx, max_dy) < 1.0 or min(max_dx, max_dy) < 0.6:
+        return path
+
+    z_top = max(p[2] for p in path)
+    z_trim_lo = z_top - _U_TRIM_TOP_BAND_M
+
+    reached_far_x = False
+    reached_far_y = False
+    best_i: int | None = None
+    best_near = math.inf
+    for i, p in enumerate(path):
+        dx = abs(p[0] - x0)
+        dy = abs(p[1] - y0)
+        if dx >= 0.7 * max_dx:
+            reached_far_x = True
+        if dy >= 0.7 * max_dy:
+            reached_far_y = True
+        near_x = dx <= 0.3 * max_dx
+        near_y = dy <= 0.3 * max_dy
+        far_x = dx >= 0.5 * max_dx
+        far_y = dy >= 0.5 * max_dy
+        in_top_band = p[2] >= z_trim_lo
+        if not (
+            in_top_band
+            and reached_far_x
+            and reached_far_y
+            and ((near_y and far_x) or (near_x and far_y))
+        ):
+            # Already found a landing approach, then left the near-band → backtrack.
+            if best_i is not None and i > best_i + 1:
+                return path[: best_i + 1]
+            continue
+        near = dy if far_x and near_y else dx
+        if near < best_near - 1e-6:
+            best_near = near
+            best_i = i
+        elif near > best_near + 0.12 and best_i is not None:
+            # Moving away from the start side again (back up the flight).
+            return path[: best_i + 1]
+    if best_i is not None:
+        return path[: best_i + 1]
+    return path
+
+
+def walk_path_from_tread_slices(
+    verts: list[tuple[float, float, float]],
+    faces: list[tuple[int, int, int]],
+    *,
+    up_dot: float = 0.85,
+    z_bin_m: float = 0.12,
+    cluster_cell_m: float = 0.4,
+    smooth_window: int = 3,
+    z_hi: float | None = None,
+    min_face_area_m2: float = 0.02,
+    local_radius_m: float = 1.1,
+) -> list[tuple[float, float, float]]:
+    """Build a bottom→top 3D climb centreline from the stair mesh.
+
+    Slices the mesh by Z (≈ riser), then **walks continuity** with a local
+    pick near the previous tip. The bottom tip is the area-weighted mid-mass
+    of that band (not the densest mesh cluster — walls/stringers over-tessellate).
+    Later bins stay local so a U-stair does not average both arms into the well.
+    Each sample is then snapped to the clear-width midpoint of solid tread
+    faces before flight runs are straightened in XY.
+
+    Tiny upward faces (rail caps) are dropped. ``z_hi`` optionally caps
+    samples at the next storey so a mesh that bleeds upward cannot walk back
+    up the second flight.
+    """
+    if len(verts) < 3:
+        return []
+
+    tread_pts = (
+        _upward_face_centroids(verts, faces, up_dot, min_area_m2=min_face_area_m2)
+        if faces
+        else []
+    )
+    # Fall back to unfiltered faces, then raw verts, if the area cut is too harsh.
+    if len(tread_pts) < 4 and faces:
+        tread_pts = _upward_face_centroids(verts, faces, up_dot, min_area_m2=0.0)
+    # Weighted tread samples, or unweighted verts (area=1) as last resort.
+    sample_w: list[tuple[float, float, float, float]]
+    if len(tread_pts) >= 4:
+        sample_w = tread_pts
+    else:
+        sample_w = [(v[0], v[1], v[2], 1.0) for v in verts]
+    if z_hi is not None:
+        sample_w = [p for p in sample_w if p[2] <= z_hi]
+    if len(sample_w) < 2:
+        return []
+
+    bins: dict[float, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for p in sample_w:
+        key = round(p[2] / z_bin_m) * z_bin_m
+        bins[key].append(p)
+
+    z_keys = sorted(bins)
+    if len(z_keys) < 2:
+        return []
+
+    r2 = local_radius_m * local_radius_m
+    raw: list[tuple[float, float, float]] = []
+    prev: tuple[float, float, float] | None = None
+    for z_key in z_keys:
+        pts = bins[z_key]
+        if not pts:
+            continue
+        xyz = [(p[0], p[1], p[2]) for p in pts]
+        if prev is None:
+            # Bottom tip = mid-mass of this tread band (area-weighted), not the
+            # densest mesh cluster — triangulation piles up on walls/stringers
+            # and a count-based seed locks the whole climb off-centre.
+            seed = _area_weighted_mean_point(pts)
+            near = [
+                p
+                for p in pts
+                if (p[0] - seed[0]) ** 2 + (p[1] - seed[1]) ** 2 <= r2
+            ]
+            pick = (
+                _area_weighted_mean_point(near)
+                if len(near) >= 3
+                else seed
+            )
+        else:
+            near = [
+                p for p in pts if (p[0] - prev[0]) ** 2 + (p[1] - prev[1]) ** 2 <= r2
+            ]
+            if len(near) >= 3:
+                pick = _area_weighted_mean_point(near)
+            else:
+                candidates = _xy_cluster_centroids(xyz, cluster_cell_m)
+                if not candidates:
+                    continue
+                pdx = prev[0] - raw[-2][0] if len(raw) >= 2 else 0.0
+                pdy = prev[1] - raw[-2][1] if len(raw) >= 2 else 0.0
+                plen = math.hypot(pdx, pdy)
+
+                def _score(
+                    c: tuple[float, float, float],
+                    _prev: tuple[float, float, float] = prev,
+                ) -> float:
+                    d2 = (c[0] - _prev[0]) ** 2 + (c[1] - _prev[1]) ** 2
+                    if plen > 0.08:
+                        forward = (
+                            (c[0] - _prev[0]) * pdx + (c[1] - _prev[1]) * pdy
+                        ) / plen
+                        if forward < -0.05:
+                            d2 += 25.0
+                    return d2
+
+                pick = min(candidates, key=_score)
+        raw.append(pick)
+        prev = pick
+
+    if len(raw) < 2:
+        return []
+
+    raw = _trim_completed_u_turn(raw)
+    # Snap each tip to the mid-width of local tread faces before smoothing so
+    # rail-dense triangulation cannot leave the climb on the outer stringer.
+    raw = _centre_on_local_tread_width(raw, sample_w)
+
+    # Light XY smooth — keep each sample's Z so the climb stays monotonic.
+    # Do not average across large plan jumps (half-turn arm switches) or the
+    # window collapses into the void between flights.
+    w = max(1, smooth_window)
+    if w > 1 and len(raw) >= 3:
+        half = w // 2
+        smooth: list[tuple[float, float, float]] = []
+        for i, p in enumerate(raw):
+            window = [p]
+            for j in range(i - 1, max(-1, i - half - 1), -1):
+                q = raw[j]
+                if math.hypot(q[0] - window[-1][0], q[1] - window[-1][1]) > 1.0:
+                    break
+                window.append(q)
+            for j in range(i + 1, min(len(raw), i + half + 1)):
+                q = raw[j]
+                if math.hypot(q[0] - window[-1][0], q[1] - window[-1][1]) > 1.0:
+                    break
+                window.append(q)
+            sx = sum(q[0] for q in window) / len(window)
+            sy = sum(q[1] for q in window) / len(window)
+            smooth.append((sx, sy, p[2]))
+        raw = smooth
+
+    raw = _smooth_flight_centreline(raw)
+    return _densify_climb(raw)
+
+
+def _walking_line_xy_from_element(element) -> list[tuple[float, float]] | None:
+    """Read an IFC WalkingLine / Axis Curve2D polyline in local XY, if present."""
+    rep = getattr(element, "Representation", None)
+    if rep is None:
+        return None
+    for sub in rep.Representations or []:
+        ident = (getattr(sub, "RepresentationIdentifier", None) or "").lower()
+        if ident not in ("walkingline", "axis"):
+            continue
+        for item in sub.Items or []:
+            pts: list[tuple[float, float]] = []
+            if item.is_a("IfcPolyline"):
+                for p in item.Points or []:
+                    c = getattr(p, "Coordinates", None)
+                    if c is None or len(c) < 2:
+                        continue
+                    pts.append((float(c[0]), float(c[1])))
+            elif item.is_a("IfcIndexedPolyCurve"):
+                points = getattr(item, "Points", None)
+                coord = getattr(points, "CoordList", None) if points is not None else None
+                if coord:
+                    for c in coord:
+                        if len(c) >= 2:
+                            pts.append((float(c[0]), float(c[1])))
+            if len(pts) >= 2:
+                return pts
+    return None
+
+
+def _element_world_matrix(element) -> np.ndarray | None:
+    if getattr(element, "ObjectPlacement", None) is None:
+        return None
+    try:
+        return np.array(
+            ifcopenshell.util.placement.get_local_placement(element.ObjectPlacement),
+            dtype=float,
+        )
+    except Exception:
+        return None
+
+
+def _walking_line_world_xy(element, unit: float) -> list[tuple[float, float]] | None:
+    local = _walking_line_xy_from_element(element)
+    if not local:
+        return None
+    matrix = _element_world_matrix(element)
+    if matrix is not None:
+        # Placement translation is in file units, like the Curve2D coords.
+        matrix = matrix.copy()
+        matrix[:3, 3] *= unit
+    world: list[tuple[float, float]] = []
+    for x, y in local:
+        lx, ly = x * unit, y * unit
+        if matrix is not None:
+            v = matrix @ np.array([lx, ly, 0.0, 1.0], dtype=float)
+            world.append((float(v[0]), float(v[1])))
+        else:
+            world.append((lx, ly))
+    return world if len(world) >= 2 else None
+
+
+def _lift_by_arc_length(
+    xy: list[tuple[float, float]], z_lo: float, z_hi: float
+) -> list[tuple[float, float, float]]:
+    lengths = [0.0]
+    for i in range(1, len(xy)):
+        lengths.append(lengths[-1] + math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]))
+    total = lengths[-1] or 1.0
+    return [(x, y, z_lo + (z_hi - z_lo) * (s / total)) for (x, y), s in zip(xy, lengths)]
+
+
+_FLAT_PIECE_MAX_RISE_M = 0.3
+
+
+def _stair_walk_path_from_walking_line(
+    index: dict[str, _MeshData], ifc, stair, aggregated_parts: dict
+) -> list[Point3D] | None:
+    """Stitch authored WalkingLine/Axis curves of every stair part into one climb.
+
+    Revit exports one walking line per flight and per landing (a half-turn stair
+    is flight → landing → flight). Each flight climbs over its own mesh Z range;
+    landings stay flat. Pieces are ordered by height and chained end-to-start.
+    """
+    unit = float(ifcopenshell.util.unit.calculate_unit_scale(ifc) or 1.0)
+    part_pieces: list[tuple[float, float, list[tuple[float, float]]]] = []
+    for el in aggregated_parts.get(stair, ()):
+        xy = _walking_line_world_xy(el, unit)
+        if not xy:
+            continue
+        verts, _ = _mesh_verts_faces(index, el)
+        if not verts:
+            continue
+        zs = [v[2] for v in verts]
+        part_pieces.append((min(zs), max(zs), xy))
+    if not part_pieces:
+        # Stair-level line only matters when no part carries its own.
+        xy = _walking_line_world_xy(stair, unit)
+        verts, _ = _stair_mesh_verts_faces(index, stair, aggregated_parts)
+        if not xy or not verts:
+            return None
+        zs = [v[2] for v in verts]
+        part_pieces.append((min(zs), max(zs), xy))
+    dense = stitch_walk_pieces(part_pieces)
+    if len(dense) < 2:
+        return None
+    return [Point3D(x=x, y=y, z=z) for x, y, z in dense]
+
+
+def stitch_walk_pieces(
+    pieces: list[tuple[float, float, list[tuple[float, float]]]],
+) -> list[tuple[float, float, float]]:
+    """Chain per-part walking lines ``(z_lo, z_hi, world_xy)`` into one 3D climb.
+
+    Pieces rising less than ``_FLAT_PIECE_MAX_RISE_M`` are landings and stay
+    flat at the current height; flights climb by arc length to their ``z_hi``.
+    """
+    if not pieces:
+        return []
+    part_pieces = sorted(pieces, key=lambda p: (p[0], p[1]))
+
+    def _d2(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+        return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+
+    xy_chain = [list(p[2]) for p in part_pieces]
+    for i in range(1, len(xy_chain)):
+        prev_end = xy_chain[i - 1][-1]
+        if _d2(prev_end, xy_chain[i][-1]) < _d2(prev_end, xy_chain[i][0]):
+            xy_chain[i].reverse()
+    if len(xy_chain) > 1:
+        nxt = xy_chain[1][0]
+        if _d2(xy_chain[0][0], nxt) < _d2(xy_chain[0][-1], nxt):
+            xy_chain[0].reverse()
+
+    out: list[tuple[float, float, float]] = []
+    for (z_lo, z_hi, _), xy in zip(part_pieces, xy_chain):
+        start_z = out[-1][2] if out else z_lo
+        if z_hi - z_lo <= _FLAT_PIECE_MAX_RISE_M:
+            seg = [(x, y, start_z) for x, y in xy]
+        else:
+            seg = _lift_by_arc_length(xy, max(start_z, z_lo), z_hi)
+        out.extend(seg)
+    if len(out) < 2:
+        return []
+    return _densify_climb(out, max_step_m=0.25, max_plan_jump_m=math.inf)
+
+
+def _stair_walk_z_hi(ifc, stair, z0: float) -> float | None:
+    """Cap climb samples at the next storey (+pad) when storey elevations exist."""
+    elevs: list[float] = []
+    for storey in ifc.by_type("IfcBuildingStorey"):
+        metres = storey_elevation_metres(ifc, storey)
+        if metres is not None:
+            elevs.append(float(metres))
+    elevs = sorted(set(elevs))
+    for elev in elevs:
+        if elev > z0 + 0.4:
+            return elev + 0.35
+    return None
+
+
+def _dist_point_to_segment(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    abx, aby = bx - ax, by - ay
+    denom = abx * abx + aby * aby
+    if denom < 1e-18:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / denom))
+    return math.hypot(px - (ax + t * abx), py - (ay + t * aby))
+
+
+def _dist_to_ring_boundary(x: float, y: float, ring: list[tuple[float, float]]) -> float:
+    if len(ring) < 2:
+        return 0.0
+    best = math.inf
+    for i in range(len(ring)):
+        a = ring[i]
+        b = ring[(i + 1) % len(ring)]
+        best = min(best, _dist_point_to_segment(x, y, a[0], a[1], b[0], b[1]))
+    return best
+
+
+def _solid_tread_faces(
+    samples: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """Drop hairline rail/stringer scraps before measuring clear width."""
+    if not samples:
+        return []
+    peak = max(p[3] for p in samples)
+    min_a = max(0.02, 0.12 * peak)
+    solid = [p for p in samples if p[3] >= min_a]
+    return solid if len(solid) >= 2 else samples
+
+
+def _centre_on_local_tread_width(
+    path: list[tuple[float, float, float]],
+    tread_samples: list[tuple[float, float, float, float]],
+    *,
+    z_tol_m: float = 0.22,
+    plan_radius_m: float = 2.0,
+) -> list[tuple[float, float, float]]:
+    """Slide each climb sample onto the clear-width mid of the local tread.
+
+    Z-bin / continuity picks can sit toward a wall or stringer. For each sample,
+    collect same-Z tread faces in a wide plan radius (wide enough to see the
+    far edge even when the tip started off-centre), drop hairline scraps, and
+    move only along the cross-track axis to the midpoint of that span — the
+    geometric mid of the walkable tread, not the densest mesh patch.
+    """
+    if len(path) < 2 or len(tread_samples) < 4:
+        return path
+    r2 = plan_radius_m * plan_radius_m
+    out: list[tuple[float, float, float]] = []
+    for i, p in enumerate(path):
+        if i + 1 < len(path):
+            tx, ty = path[i + 1][0] - p[0], path[i + 1][1] - p[1]
+        else:
+            tx, ty = p[0] - path[i - 1][0], p[1] - path[i - 1][1]
+        tlen = math.hypot(tx, ty)
+        if tlen < 1e-4:
+            out.append(p)
+            continue
+        tx, ty = tx / tlen, ty / tlen
+        nx, ny = -ty, tx
+        near = [
+            q
+            for q in tread_samples
+            if abs(q[2] - p[2]) <= z_tol_m
+            and (q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2 <= r2
+        ]
+        solid = _solid_tread_faces(near)
+        if len(solid) < 2:
+            out.append(p)
+            continue
+        # Keep only faces on this arm: within ~half a tread of the tip along
+        # the climb so a U-stair's opposite flight (same Z, far in plan) does
+        # not widen the span into the well.
+        along0 = p[0] * tx + p[1] * ty
+        arm = [
+            q
+            for q in solid
+            if abs((q[0] * tx + q[1] * ty) - along0) <= 0.85
+        ]
+        if len(arm) < 2:
+            arm = solid
+        crosses = [q[0] * nx + q[1] * ny for q in arm]
+        mid_c = 0.5 * (min(crosses) + max(crosses))
+        cur_c = p[0] * nx + p[1] * ny
+        shift = mid_c - cur_c
+        if abs(shift) < 0.02:
+            out.append(p)
+            continue
+        out.append((p[0] + nx * shift, p[1] + ny * shift, p[2]))
+    return out
+
+
+def _ray_ring_hits(
+    ox: float,
+    oy: float,
+    dx: float,
+    dy: float,
+    ring: list[tuple[float, float]],
+) -> list[float]:
+    """Positive distances t where ray o + t·d hits a ring edge."""
+    hits: list[float] = []
+    for i in range(len(ring)):
+        ax, ay = ring[i]
+        bx, by = ring[(i + 1) % len(ring)]
+        ex, ey = bx - ax, by - ay
+        den = dx * ey - dy * ex
+        if abs(den) < 1e-12:
+            continue
+        t = ((ax - ox) * ey - (ay - oy) * ex) / den
+        u = ((ax - ox) * dy - (ay - oy) * dx) / den
+        if t > 1e-8 and 0.0 <= u <= 1.0:
+            hits.append(t)
+    return hits
+
+
+def _polygon_cross_chord_mid(
+    x: float,
+    y: float,
+    nx: float,
+    ny: float,
+    polygon: list[tuple[float, float]],
+) -> tuple[float, float, float] | None:
+    """Midpoint and width of the polygon chord through (x,y) along ±(nx,ny)."""
+    fwd = _ray_ring_hits(x, y, nx, ny, polygon)
+    back = _ray_ring_hits(x, y, -nx, -ny, polygon)
+    if not fwd or not back:
+        return None
+    t1 = min(fwd)
+    t2 = min(back)
+    x0, y0 = x - nx * t2, y - ny * t2
+    x1, y1 = x + nx * t1, y + ny * t1
+    return (0.5 * (x0 + x1), 0.5 * (y0 + y1), t1 + t2)
+
+
+def _climb_dir_xy(
+    path: list[tuple[float, float, float]],
+) -> tuple[float, float] | None:
+    """Stable plan climb heading from path ends (not consecutive wobble)."""
+    if len(path) < 2:
+        return None
+    tx = path[-1][0] - path[0][0]
+    ty = path[-1][1] - path[0][1]
+    tlen = math.hypot(tx, ty)
+    if tlen >= 0.25:
+        return tx / tlen, ty / tlen
+    # Nearly vertical in plan — use the longest consecutive step.
+    best = 0.0
+    best_d = (0.0, 0.0)
+    for i in range(1, len(path)):
+        dx = path[i][0] - path[i - 1][0]
+        dy = path[i][1] - path[i - 1][1]
+        d = math.hypot(dx, dy)
+        if d > best:
+            best = d
+            best_d = (dx, dy)
+    if best < 1e-4:
+        return None
+    return best_d[0] / best, best_d[1] / best
+
+
+def _centre_on_polygon_width(
+    path: list[tuple[float, float, float]],
+    polygon: list[tuple[float, float]],
+    *,
+    max_width_m: float = 3.5,
+) -> list[tuple[float, float, float]]:
+    """Snap each sample to the mid of the stair footprint chord (clear width).
+
+    Mesh tread faces at a Z bin are often a thin strip (nosing / partial slab),
+    so mesh-span mid can sit against a rail while the plan footprint is ~2 m
+    wide. The polygon chord is the real flight clear width. Chords wider than
+    ``max_width_m`` are skipped (U-hull rays that jump the well).
+
+    Cross-track uses the overall climb heading (first→last), not consecutive
+    sample wobble — otherwise “across” flips along the flight and the tip
+    never moves toward mid-width.
+    """
+    if len(path) < 2 or len(polygon) < 3:
+        return path
+    climb = _climb_dir_xy(path)
+    if climb is None:
+        return path
+    tx, ty = climb
+    nx, ny = -ty, tx
+    out: list[tuple[float, float, float]] = []
+    for p in path:
+        mid = _polygon_cross_chord_mid(p[0], p[1], nx, ny, polygon)
+        if mid is None or mid[2] < 0.4 or mid[2] > max_width_m:
+            out.append(p)
+            continue
+        out.append((mid[0], mid[1], p[2]))
+    return out
+
+
+def _pull_walk_inward(
+    path: list[tuple[float, float, float]],
+    polygon: list[tuple[float, float]],
+    *,
+    min_clear_m: float = 0.55,
+) -> list[tuple[float, float, float]]:
+    """Nudge climb samples away from the stair outline (handrails / stringers).
+
+    Tread-slice means often sit near the outer riser edge; a thick route tube
+    then clips through the balustrade. Keep ~min_clear_m clearance from the
+    plan hull by pushing toward the polygon centroid when needed. (Convex
+    hulls of U-stairs still need `_centre_on_local_tread_width` for well-side
+    rail hug — the inner railing is not on the outer ring.)
+    """
+    if len(path) < 2 or len(polygon) < 3:
+        return path
+    cx = sum(p[0] for p in polygon) / len(polygon)
+    cy = sum(p[1] for p in polygon) / len(polygon)
+    out: list[tuple[float, float, float]] = []
+    for x, y, z in path:
+        d = _dist_to_ring_boundary(x, y, polygon)
+        if d >= min_clear_m:
+            out.append((x, y, z))
+            continue
+        dx, dy = cx - x, cy - y
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            out.append((x, y, z))
+            continue
+        need = min_clear_m - d + 0.05
+        out.append((x + dx / length * need, y + dy / length * need, z))
+    return out
+
+
+_STAIR_PSET_NAMES = ("Pset_StairFlightCommon", "Pset_StairCommon")
+
+
+def _stair_hints(ifc, stair, aggregated_parts: dict) -> StairHints:
+    """RiserHeight / TreadLength / NumberOfRiser / WalkingLineOffset in metres.
+
+    Flight psets win over the stair pset; NumberOfRiser sums across flights.
+    """
+    scale = ifcopenshell.util.unit.calculate_unit_scale(ifc)
+    hints = StairHints()
+    flight_risers = 0
+    stair_risers: int | None = None
+    for el in (*aggregated_parts.get(stair, ()), stair):
+        try:
+            psets = ifcopenshell.util.element.get_psets(el)
+        except Exception:  # noqa: BLE001
+            continue
+        for name in _STAIR_PSET_NAMES:
+            props = psets.get(name) or {}
+
+            def length(key: str) -> float | None:
+                v = props.get(key)
+                return float(v) * scale if isinstance(v, (int, float)) and v > 0 else None
+
+            hints.riser_height = hints.riser_height or length("RiserHeight")
+            hints.tread_length = hints.tread_length or length("TreadLength")
+            hints.walking_line_offset = hints.walking_line_offset or length("WalkingLineOffset")
+            n = props.get("NumberOfRiser")
+            if isinstance(n, int) and n > 0:
+                if el is stair:
+                    stair_risers = n
+                else:
+                    flight_risers += n
+    hints.n_risers = flight_risers or stair_risers
+    return hints
+
+
+def _stair_walkline_parts(index: dict[str, _MeshData], stair, aggregated_parts: dict) -> list[_MeshData]:
+    """Stair + flights + landing slabs; railings and stringers/members are not walked on."""
+    parts: list[_MeshData] = []
+    for el in (stair, *aggregated_parts.get(stair, ())):
+        if el.is_a("IfcRailing") or el.is_a("IfcMember"):
+            continue
+        v, f = _mesh_verts_faces(index, el)
+        if v and f:
+            parts.append((v, f))
+    return parts
+
+
+_WALKLINE_METHOD = {"riser": "mesh_risers", "tread_only": "mesh_treads"}
+
+
+def _stair_walk_path(
+    index: dict[str, _MeshData],
+    ifc,
+    stair,
+    aggregated_parts: dict,
+    polygon: list[tuple[float, float]] | None = None,
+) -> tuple[list[Point3D], str]:
+    """Ordered bottom→top walk centreline for tube drawing.
+
+    Authored WalkingLine/Axis → riser-chain nosing line → tread chain →
+    Z-slice heuristic → none (the frontend then draws a straight shaft).
+    """
+    verts, faces = _stair_mesh_verts_faces(index, stair, aggregated_parts)
+
+    authored = _stair_walk_path_from_walking_line(index, ifc, stair, aggregated_parts)
+    if authored and len(authored) >= 2:
+        return authored, "ifc_walking_line"
+
+    try:
+        derived = derive_walkline(
+            _stair_walkline_parts(index, stair, aggregated_parts),
+            _stair_hints(ifc, stair, aggregated_parts),
+            polygon,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("stair walkline derivation failed for %s", _gid(stair), exc_info=True)
+        derived = None
+    if derived is not None:
+        for w in derived.warnings:
+            logger.debug("stair %s walkline: %s", _gid(stair), w)
+        return [Point3D(x=x, y=y, z=z) for x, y, z in derived.points], _WALKLINE_METHOD[derived.method]
+
+    z0 = min((v[2] for v in verts), default=0.0) if verts else 0.0
+    raw = walk_path_from_tread_slices(verts, faces, z_hi=_stair_walk_z_hi(ifc, stair, z0))
+    if len(raw) >= 2:
+        return [Point3D(x=x, y=y, z=z) for x, y, z in raw], "mesh_tread_slices"
+    return [], "unavailable"
+
+
 _FootprintT = TypeVar("_FootprintT")
 
 
@@ -1272,14 +2240,30 @@ def _hull_or_bbox_footprint(
 
 
 def _stair_footprint(index: dict[str, _MeshData], ifc, stair, aggregated_parts: dict) -> StairFootprint:
-    """Stairs stay on hull/bbox for v1 overlay (not full outline)."""
-    return _hull_or_bbox_footprint(
+    """Hull/bbox for plan overlay, plus a 3D walk centreline for the route tube."""
+    base = _hull_or_bbox_footprint(
         _gid(stair),
         _name(stair),
         _storey_gid(ifc, stair),
         _stair_xy_points(index, stair, aggregated_parts),
         stair,
         StairFootprint,
+    )
+    poly = [(p.x, p.y) for p in base.polygon]
+    walk_path, walk_method = _stair_walk_path(
+        index, ifc, stair, aggregated_parts, poly if len(poly) >= 3 else None
+    )
+    # Mesh traces often hug a rail, so they get recentred on the footprint.
+    # An authored WalkingLine is already the centreline. Snapping it to a
+    # footprint with corner cuts puts a hitch in an otherwise straight flight.
+    if walk_path and len(base.polygon) >= 3 and walk_method == "mesh_tread_slices":
+        centred = _centre_on_polygon_width(
+            [(p.x, p.y, p.z) for p in walk_path], poly
+        )
+        pulled = _pull_walk_inward(centred, poly)
+        walk_path = [Point3D(x=x, y=y, z=z) for x, y, z in pulled]
+    return base.model_copy(
+        update={"walk_path": walk_path, "walk_path_method": walk_method}
     )
 
 
@@ -1409,9 +2393,137 @@ def _furniture_storey(
     return _nearest_storey_gid(storeys, z)
 
 
+def _walk_band_m(floor_elev_m: float) -> tuple[float, float]:
+    return floor_elev_m + _WALK_BAND_MIN_M, floor_elev_m + _WALK_BAND_MAX_M
+
+
+def _clip_segment_xy_at_z(
+    p: tuple[float, float, float],
+    q: tuple[float, float, float],
+    z_plane: float,
+) -> tuple[float, float] | None:
+    """XY where segment ``p–q`` crosses ``z_plane``, or None if no crossing."""
+    dz = q[2] - p[2]
+    if abs(dz) < 1e-12:
+        return None
+    t = (z_plane - p[2]) / dz
+    if t < 0.0 or t > 1.0:
+        return None
+    return (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+
+
+def _mesh_xy_in_z_band(
+    verts: list[tuple[float, float, float]],
+    faces: list[tuple[int, int, int]],
+    z_lo: float,
+    z_hi: float,
+) -> list[tuple[float, float]]:
+    """Plan XY of the mesh *inside* ``[z_lo, z_hi]`` only.
+
+    Tall stair-rail faces span many storeys. Taking every face vertex that
+    merely *touches* the band would pull Level-2 hulls sideways across the
+    whole flight. Clip edges at the band planes and keep in-band verts only.
+    """
+    if not verts:
+        return []
+    if not faces:
+        return [(v[0], v[1]) for v in verts if z_lo <= v[2] <= z_hi]
+    pts: list[tuple[float, float]] = []
+    for a, b, c in faces:
+        try:
+            tri = (verts[a], verts[b], verts[c])
+        except IndexError:
+            continue
+        zs = (tri[0][2], tri[1][2], tri[2][2])
+        if max(zs) < z_lo or min(zs) > z_hi:
+            continue
+        for p in tri:
+            if z_lo <= p[2] <= z_hi:
+                pts.append((p[0], p[1]))
+        for i in range(3):
+            p, q = tri[i], tri[(i + 1) % 3]
+            for z_plane in (z_lo, z_hi):
+                hit = _clip_segment_xy_at_z(p, q, z_plane)
+                if hit is not None:
+                    pts.append(hit)
+    return pts
+
+
+def _railing_footprint_for_storey(
+    index: dict[str, _MeshData],
+    ifc,
+    item,
+    storey_gid: str,
+    floor_elev_m: float,
+) -> FurnitureFootprint | None:
+    """Plan obstacle for one storey: only the railing mesh inside that walk band.
+
+    Multi-storey stair guards are sliced per level — not cloned whole, not
+    thickened — so Level 2 only sees the Level-2 portion of the rail.
+    """
+    verts, faces = _mesh_verts_faces(index, item)
+    z_lo, z_hi = _walk_band_m(floor_elev_m)
+    xy = _unique_xy(_mesh_xy_in_z_band(verts, faces, z_lo, z_hi))
+    if len(xy) < 3:
+        return None
+    hull = _convex_hull(xy)
+    if len(hull) < 3:
+        return None
+    if abs(_signed_area(hull)) < _MIN_RAILING_AREA_M2:
+        return None
+    return FurnitureFootprint(
+        global_id=_gid(item),
+        name=_name(item),
+        storey_global_id=storey_gid,
+        polygon=_to_points(hull),
+        incomplete=False,
+        method="ifc_mesh_xy_hull",
+    )
+
+
+def _railing_footprints(
+    index: dict[str, _MeshData],
+    ifc,
+    item,
+    storeys: list[StoreyFootprintMeta],
+) -> list[FurnitureFootprint]:
+    """One sliced railing footprint per storey whose walk band hits the mesh."""
+    extent = _furniture_z_extent_m(index, ifc, item)
+    out: list[FurnitureFootprint] = []
+    seen: set[str] = set()
+    for s in storeys:
+        if s.elevation is None or s.global_id in seen:
+            continue
+        elev = float(s.elevation)
+        if extent is not None and not _overlaps_walk_band(extent[0], extent[1], elev):
+            continue
+        fp = _railing_footprint_for_storey(index, ifc, item, s.global_id, elev)
+        if fp is None:
+            continue
+        seen.add(s.global_id)
+        out.append(fp)
+    return out
+
+
+def _occupancy_rings_from_faces(
+    verts: list[tuple[float, float, float]],
+    faces: list[tuple[int, int, int]],
+    min_area: float,
+) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]:
+    """Boundary rings of a face subset, or [] if too thin to outline."""
+    if len(faces) < 1:
+        return []
+    edges = _boundary_edges_xy(verts, faces)
+    if len(edges) < 3:
+        return []
+    return _classify_occupancy_rings(_stitch_rings(edges), min_area, simplify_eps=0.01)
+
+
 def _furniture_mesh_plan(
     verts: list[tuple[float, float, float]],
     faces: list[tuple[int, int, int]],
+    *,
+    min_area: float = _MIN_FURNITURE_AREA_M2,
 ) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] | None:
     """True plan occupancy: every horizontal-face ring, never a convex hull.
 
@@ -1419,17 +2531,23 @@ def _furniture_mesh_plan(
     is stitched and classified on its own so a desk is not punched out as a
     "hole" in a privacy-screen loop that merely overlaps it in XY. Sibling
     caps stay as separate solids; the chair well is empty space.
+
+    Thin desk tops (~2–3 cm) cancel when top + underside land in the same
+    0.1 m Z bucket (Floor 1 / Floor 3 Trapelo Abak vs Floor 2, which luckily
+    straddled a rounding boundary). Use centimetre buckets, and also stitch
+    upward-only / downward-only subsets per band so a merged bucket cannot
+    erase the worksurface.
     """
     solids: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
-    for band in _horizontal_z_slabs(verts, faces):
-        edges = _boundary_edges_xy(verts, band)
-        if len(edges) < 3:
-            continue
-        solids.extend(
-            _classify_occupancy_rings(
-                _stitch_rings(edges), _MIN_FURNITURE_AREA_M2, simplify_eps=0.01
-            )
-        )
+    # Centimetre buckets — decimetre grouping merges a desk top with its
+    # underside and edge-counting then deletes every plan edge.
+    for band in _horizontal_z_slabs(verts, faces, z_ndigits=2):
+        upward = [f for f in band if _tri_normal(verts, f)[2] >= 0.0]
+        downward = [f for f in band if _tri_normal(verts, f)[2] < 0.0]
+        # Combined + per-sign: whichever pass still has unpaired boundary
+        # edges yields the desk rectangle; duplicates drop in dedupe.
+        for subset in (band, upward, downward):
+            solids.extend(_occupancy_rings_from_faces(verts, subset, min_area))
     solids = _dedupe_occupancy_solids(solids)
     if solids:
         return solids
@@ -1440,7 +2558,7 @@ def _furniture_mesh_plan(
     if outlined is None:
         return None
     exterior, holes = outlined
-    if abs(_signed_area(exterior)) < _MIN_FURNITURE_AREA_M2 or len(exterior) < 3:
+    if abs(_signed_area(exterior)) < min_area or len(exterior) < 3:
         return None
     return [(exterior, holes)]
 
@@ -1450,16 +2568,17 @@ def _furniture_footprint(
     ifc,
     item,
     storeys: list[StoreyFootprintMeta],
+    *,
+    min_area: float = _MIN_FURNITURE_AREA_M2,
+    require_dimensions: bool = True,
+    allow_hull: bool = False,
 ) -> FurnitureFootprint | None:
-    """Furniture plan obstacle: true occupancy rings from the mesh (L-desks
-    keep their indent; cubicle screens stay as sibling solids), then a
-    *dimensioned* placement bbox. Never a convex hull of the whole mesh.
+    """Plan obstacle from furniture (or railing): mesh occupancy rings, then
+    optional placement bbox / hull.
 
-    A *measured* outline under `_MIN_FURNITURE_AREA_M2` is dropped rather
-    than kept or re-approximated — wall art and small fixtures clutter the
-    local pathfinding obstacle set without blocking a walkable route.
-    Undimensioned furniture must not invent a 1×1 m square (the shared bbox
-    helper's default).
+    Furniture defaults: no whole-mesh hull; bbox only when OverallWidth+Depth
+    exist. Railings pass ``allow_hull=True`` and a lower ``min_area`` so thin
+    guardrails still block the navmesh.
 
     Items whose Z extent misses the storey's person-height walk band (ceiling
     fixtures, etc.) are dropped so they neither draw on the plan nor feed
@@ -1473,7 +2592,7 @@ def _furniture_footprint(
 
     verts, faces = _mesh_verts_faces(index, item)
     if verts and faces:
-        solids = _furniture_mesh_plan(verts, faces)
+        solids = _furniture_mesh_plan(verts, faces, min_area=min_area)
         if solids:
             (exterior, holes), *rest = solids
             return FurnitureFootprint(
@@ -1494,16 +2613,17 @@ def _furniture_footprint(
         _unique_xy((v[0], v[1]) for v in verts) if verts else _mesh_xy_points(index, item),
         item,
         FurnitureFootprint,
-        min_area=_MIN_FURNITURE_AREA_M2,
-        require_dimensions=True,
-        allow_hull=False,
+        min_area=min_area,
+        require_dimensions=require_dimensions,
+        allow_hull=allow_hull,
     )
 
 
 def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
     """
-    Derive footprints for spaces, doors, openings, stairs, and walls used by
-    connectivity / plan overlay / strip heal.
+    Derive footprints for spaces, doors, openings, stairs, walls, furniture,
+    and railings (railings fold into the furniture obstacle list) used by
+    connectivity / plan overlay / strip heal / navmesh.
 
     Element lists are gathered *before* any geometry is touched so that
     _build_mesh_index can tessellate every element this function will need
@@ -1514,13 +2634,12 @@ def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
 
     storeys: list[StoreyFootprintMeta] = []
     for storey in ifc.by_type("IfcBuildingStorey"):
-        elev = getattr(storey, "Elevation", None)
         storeys.append(
             StoreyFootprintMeta(
                 global_id=_gid(storey),
                 name=_name(storey),
-                # Elevation is project length units; footprints contract is metres.
-                elevation=length_to_metres(ifc, float(elev) if elev is not None else None),
+                # Prefer placement Z over Elevation (see storey_elevation_metres).
+                elevation=storey_elevation_metres(ifc, storey),
             )
         )
 
@@ -1553,6 +2672,17 @@ def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
         seen_furniture.add(gid)
         furniture_elements.append(item)
 
+    # Guardrails / balustrades — same nav obstacles as furniture so routes
+    # cannot cut through a railing into a stair void or balcony edge.
+    seen_railing: set[str] = set()
+    railing_elements = []
+    for item in ifc.by_type("IfcRailing"):
+        gid = _gid(item)
+        if not gid or gid in seen_railing:
+            continue
+        seen_railing.add(gid)
+        railing_elements.append(item)
+
     mesh_index = _build_mesh_index(
         ifc,
         [
@@ -1563,6 +2693,7 @@ def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
             *stair_part_elements,
             *wall_elements,
             *furniture_elements,
+            *railing_elements,
         ],
     )
 
@@ -1584,6 +2715,8 @@ def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
         footprint = _furniture_footprint(mesh_index, ifc, item, storeys)
         if footprint is not None:
             furniture.append(footprint)
+    for item in railing_elements:
+        furniture.extend(_railing_footprints(mesh_index, ifc, item, storeys))
 
     return FootprintsDocument(
         model_id=model_id,

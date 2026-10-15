@@ -9,6 +9,14 @@ class Point2D(BaseModel):
     y: float
 
 
+class Point3D(BaseModel):
+    """World-space point in IFC metres (Z up). Used for stair walking paths."""
+
+    x: float
+    y: float
+    z: float
+
+
 class StoreyFootprintMeta(BaseModel):
     global_id: str
     name: str = ""
@@ -94,7 +102,12 @@ class OpeningPortal(BaseModel):
 
 
 class StairFootprint(BaseModel):
-    """2D plan outline for an IfcStair (top-down hull), for floorplan overlay."""
+    """2D plan outline for an IfcStair (top-down hull), for floorplan overlay.
+
+    `walk_path` is an ordered bottom→top centreline (IFC metres) used only to
+    draw the 3D route tube along the stair. It does not change graph routing.
+    Empty when we could not recover a walking line from the IFC or mesh.
+    """
 
     global_id: str
     name: str = ""
@@ -104,6 +117,14 @@ class StairFootprint(BaseModel):
     method: Literal[
         "ifc_mesh_xy_hull",
         "ifc_placement_bbox",
+        "unavailable",
+    ] = "unavailable"
+    walk_path: list[Point3D] = Field(default_factory=list)
+    walk_path_method: Literal[
+        "ifc_walking_line",
+        "mesh_risers",
+        "mesh_treads",
+        "mesh_tread_slices",
         "unavailable",
     ] = "unavailable"
 
@@ -124,11 +145,15 @@ class WallFootprint(BaseModel):
 
 
 class FurnitureFootprint(BaseModel):
-    """2D plan occupancy for an IfcFurnishingElement/IfcFurniture, used as a
-    local-pathfinding obstacle alongside walls. Mesh XY rings (concave, one
-    solid per desk/screen/seat cap) — never a convex hull of the whole mesh.
-    `polygon` is the largest solid; `parts` are sibling solids; `holes` are
-    voids in `polygon`."""
+    """2D plan occupancy used as a local-pathfinding obstacle alongside walls.
+
+    Sourced from ``IfcFurnishingElement`` / ``IfcFurniture`` and also from
+    ``IfcRailing`` (guardrails must not be walkable). Mesh XY rings (concave,
+    one solid per desk/screen/seat cap) — never a convex hull of the whole
+    mesh for furniture; railings may fall back to a thin hull. ``polygon`` is
+    the largest solid; ``parts`` are sibling solids; ``holes`` are voids in
+    ``polygon``.
+    """
 
     global_id: str
     name: str = ""

@@ -2,8 +2,17 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildActiveStoreyRouteTubePoints,
+  buildNavmeshRouteTubePolylines,
   buildRouteTubePolylines,
+  buildVerticalTubeSplice,
+  clipWalkPathToElevations,
+  pinWalkTipsToStoreys,
+  retargetFloorRunToStairEnd,
   ROUTE_TUBE_HEIGHT_OFFSET_M,
+  stairForVerticalHop,
+  stairRunFrame,
+  stairSplicePlanSamples,
+  walkPathSamplesForHop,
 } from "./route-tube.ts";
 import type { FootprintsDocument } from "../types/footprints.ts";
 import type { RouteResult } from "../types/graph.ts";
@@ -370,12 +379,748 @@ describe("route-tube", () => {
       },
     });
     assert.ok(both);
-    assert.ok(both!.length >= 2, `expected ≥2 storey tubes, got ${both!.length}`);
-    // Different elevations (S1 ≈ 0.7, S2 ≈ 4.2 with height offset).
-    const y0 = both![0]![0]!.y;
-    const y1 = both![1]![0]!.y;
-    assert.ok(Math.abs(y0 - y1) > 2, `expected distinct floors, y=${y0},${y1}`);
+    // Floor (blue) + stair (red) + floor (blue) — colour-split at walk tips.
+    assert.ok(both!.length >= 3, `expected floor/stair/floor, got ${both!.length}`);
+    assert.ok(both!.some((s) => s.role === "stair"));
+    assert.ok(both!.some((s) => s.role === "floor"));
+    const line = both!.flatMap((s) => s.points);
+    assert.ok(line.length >= 4);
+    assert.ok(
+      Math.abs(line[0]!.y - line[line.length - 1]!.y) > 2,
+      `expected cross-floor height change, y=${line[0]!.y},${line[line.length - 1]!.y}`,
+    );
     void routeL2;
+  });
+
+  it("projects stair splice samples along the plan run axis", () => {
+    // Long in X — run should be horizontal.
+    const poly = [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 2 },
+      { x: 0, y: 2 },
+    ];
+    const frame = stairRunFrame(poly);
+    assert.ok(frame);
+    assert.ok(Math.abs(frame!.ux) > Math.abs(frame!.uy), "run should be along X");
+
+    const samples = stairSplicePlanSamples(
+      { x: 1, y: 5 },
+      { x: 9, y: 5 },
+      poly,
+      5,
+    );
+    assert.equal(samples.length, 5);
+    // Centreline y ≈ 1, and x should advance along the run.
+    assert.ok(samples[0]!.x < samples[samples.length - 1]!.x);
+    for (const p of samples) {
+      assert.ok(Math.abs(p.y - 1) < 0.05, `expected centreline y≈1, got ${p.y}`);
+    }
+  });
+
+  it("keeps a vertical plan shaft when stair tips coincide (no invented diagonal)", () => {
+    const poly = [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 2 },
+      { x: 0, y: 2 },
+    ];
+    const tip = { x: 5, y: 1 };
+    const samples = stairSplicePlanSamples(tip, tip, poly, 5);
+    assert.equal(samples.length, 5);
+    for (const p of samples) {
+      assert.ok(Math.abs(p.x - tip.x) < 1e-9 && Math.abs(p.y - tip.y) < 1e-9);
+    }
+  });
+
+  it("lifts a stair splice with rising elevation along the run", () => {
+    const poly = [
+      { x: 0, y: 0 },
+      { x: 8, y: 0 },
+      { x: 8, y: 2 },
+      { x: 0, y: 2 },
+    ];
+    const splice = buildVerticalTubeSplice({
+      from: { x: 1, y: 1 },
+      to: { x: 7, y: 1 },
+      elevFrom: 0,
+      elevTo: 3,
+      kind: "stair",
+      stairPolygon: poly,
+      liftOpts: { heightOffsetM: ROUTE_TUBE_HEIGHT_OFFSET_M },
+      samples: 5,
+    });
+    assert.equal(splice.length, 5);
+    assert.ok(splice[0]!.y < splice[splice.length - 1]!.y);
+    // Plan X advances (Three x tracks IFC x without centre-delta).
+    assert.ok(splice[0]!.x < splice[splice.length - 1]!.x);
+  });
+
+  it("clips a multi-storey walk_path to the hop band (no Z zigzag)", () => {
+    // Nordic-style: one IfcStair spans L1 → parking → L2. A hop that only
+    // covers the upper band must not keep lower treads — tip pinning would
+    // reverse Z and zigzag through the well.
+    const walk = [
+      { x: 0, y: 0, z: 55.65 },
+      { x: 1, y: 0, z: 56.5 },
+      { x: 2, y: 0, z: 57.5 },
+      { x: 3, y: 0, z: 58.5 },
+      { x: 4, y: 0, z: 59.0 },
+      { x: 5, y: 0, z: 59.22 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 4, y: 0 },
+      to: { x: 5, y: 0 },
+      elevFrom: 58.9,
+      elevTo: 59.7,
+      walkPath: walk,
+    });
+    assert.ok(hop.length >= 2);
+    // Monotonic Z along the hop (ascending here) — no reverse plunge.
+    for (let i = 1; i < hop.length; i++) {
+      assert.ok(
+        hop[i]!.z + 1e-6 >= hop[i - 1]!.z,
+        `Z reversed at ${i}: ${hop[i - 1]!.z} → ${hop[i]!.z}`,
+      );
+    }
+    assert.ok(hop[0]!.z >= 58.5, `start too low: ${hop[0]!.z}`);
+    assert.equal(hop[hop.length - 1]!.z, 59.7);
+  });
+
+  it("pins walk-path tips to the hop storey elevations", () => {
+    const pinned = pinWalkTipsToStoreys(
+      [
+        { x: 1, y: 5, z: 0.3 },
+        { x: 2, y: 5, z: 2.8 },
+      ],
+      0,
+      3.5,
+    );
+    // Low end stays on the walk line (first step), not the slab at z=0.
+    assert.equal(pinned[0]!.z, 0.3);
+    assert.equal(pinned[0]!.x, 1);
+    assert.equal(pinned[pinned.length - 1]!.z, 3.5);
+    assert.ok(
+      pinned[pinned.length - 1]!.x > 2,
+      `expected upper tip to extend up-climb, got x=${pinned[pinned.length - 1]!.x}`,
+    );
+
+    // Large shortfall (mid-flight) extrapolates along the climb, not straight up.
+    const midFlight = pinWalkTipsToStoreys(
+      [
+        { x: 0, y: 0, z: 0 },
+        { x: 2, y: 0, z: 1.5 },
+      ],
+      0,
+      3.0,
+    );
+    const tip = midFlight[midFlight.length - 1]!;
+    assert.equal(tip.z, 3.0);
+    assert.ok(tip.x > 2.5, `expected climb extrapolate in X, got ${tip.x}`);
+
+    const hop = walkPathSamplesForHop({
+      from: { x: 1, y: 5 },
+      to: { x: 3, y: 5 },
+      elevFrom: 3.5,
+      elevTo: 0,
+      walkPath: [
+        { x: 1, y: 5, z: 0.2 },
+        { x: 2, y: 5, z: 1.7 },
+        { x: 3, y: 5, z: 3.3 },
+      ],
+    });
+    // Going down → reversed. Upper tip meets the storey; lower tip stays
+    // on the first nosing (z=0.2), not the slab at 0.
+    assert.equal(hop[0]!.z, 3.5);
+    assert.equal(hop[hop.length - 1]!.z, 0.2);
+  });
+
+  it("runs flat to the last tread once the upper storey height is reached", () => {
+    const walk = [
+      { x: 0, y: 0, z: 0.2 },
+      { x: 1.0, y: 0, z: 1.2 },
+      { x: 2.0, y: 0, z: 2.2 },
+      { x: 2.7, y: 0, z: 2.85 },
+      { x: 3.15, y: 0, z: 3.2 },
+      { x: 3.55, y: 0, z: 3.28 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 3.55, y: 0 },
+      elevFrom: 0,
+      elevTo: 3,
+      walkPath: walk,
+    });
+    const top = hop[hop.length - 1]!;
+    assert.equal(top.z, 3);
+    assert.ok(Math.abs(top.x - 3.55) < 0.05, `top x=${top.x}`);
+    const atHeight = hop.filter((p) => Math.abs(p.z - 3) < 0.02);
+    assert.ok(atHeight.length >= 2, "expected a flat run at the upper storey");
+    assert.ok(
+      atHeight[0]!.x < 3.1,
+      `flat run should start at the height crossing, x=${atHeight[0]!.x}`,
+    );
+    for (const p of hop) {
+      assert.ok(p.z <= 3.001, `still above the storey, z=${p.z}`);
+    }
+
+    const down = walkPathSamplesForHop({
+      from: { x: 3.55, y: 0 },
+      to: { x: 0, y: 0 },
+      elevFrom: 3,
+      elevTo: 0,
+      walkPath: walk,
+    });
+    assert.equal(down[0]!.z, 3);
+    assert.ok(Math.abs(down[0]!.x - 3.55) < 0.05, `down start x=${down[0]!.x}`);
+    assert.equal(down[down.length - 1]!.z, 0.2);
+  });
+
+  it("stops the flat top at the last tread, before a landing", () => {
+    const walk = [
+      { x: 0, y: 0, z: 0.2 },
+      { x: 1, y: 0, z: 1.2 },
+      { x: 2, y: 0, z: 2.2 },
+      { x: 2.8, y: 0, z: 3.15 },
+      { x: 4.2, y: 0, z: 3.16 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 4.2, y: 0 },
+      elevFrom: 0,
+      elevTo: 3,
+      walkPath: walk,
+    });
+    const top = hop[hop.length - 1]!;
+    assert.equal(top.z, 3);
+    assert.ok(top.x > 2.5, `short of the last tread, x=${top.x}`);
+    assert.ok(top.x < 3.2, `ran onto the landing, x=${top.x}`);
+  });
+
+  it("does not invent a ramp from the first tread down to the floor", () => {
+    const walk = [
+      { x: 1.2, y: 0, z: 1.4 },
+      { x: 1.6, y: 0, z: 1.8 },
+      { x: 2.0, y: 0, z: 2.2 },
+      { x: 2.4, y: 0, z: 2.6 },
+      { x: 2.8, y: 0, z: 3.0 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 3, y: 0 },
+      elevFrom: 0,
+      elevTo: 3.2,
+      walkPath: walk,
+    });
+    assert.ok(hop[0]!.z > 0.5, `flight was extended to the floor, z=${hop[0]!.z}`);
+    assert.ok(Math.abs(hop[0]!.x - 1.2) < 0.8);
+  });
+
+  it("unrolls a vertical walking-line stub onto the first tread", () => {
+    // Duplex: the authored line is shorter than the flight, so Z is a
+    // vertical column at each end and the slope starts several treads up.
+    const walk = [
+      { x: 0, y: 0, z: 0 },
+      { x: 0, y: 0, z: 0.15 },
+      { x: 0, y: 0, z: 0.3 },
+      { x: 0.04, y: 0, z: 0.46 },
+      { x: 0.25, y: 0, z: 0.61 },
+      { x: 0.5, y: 0, z: 0.76 },
+      { x: 2.2, y: 0, z: 2.4 },
+      { x: 2.4, y: 0, z: 2.55 },
+      { x: 2.4, y: 0, z: 2.7 },
+      { x: 2.4, y: 0, z: 2.85 },
+    ];
+    const poly = [
+      { x: -1.2, y: -1 },
+      { x: 3.6, y: -1 },
+      { x: 3.6, y: 1 },
+      { x: -1.2, y: 1 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 2.4, y: 0 },
+      elevFrom: 0,
+      elevTo: 2.85,
+      walkPath: walk,
+      stairPolygon: poly,
+    });
+    assert.ok(Math.abs(hop[0]!.z) < 0.02, `low z=${hop[0]!.z}`);
+    assert.ok(hop[0]!.x < -0.2, `slope should reach the first tread, x=${hop[0]!.x}`);
+    assert.ok(hop[0]!.x > -1.2, `left the stair, x=${hop[0]!.x}`);
+    const top = hop[hop.length - 1]!;
+    assert.ok(top.x > 2.55, `top should follow the last tread, x=${top.x}`);
+    assert.ok(top.x < 3.6, `left the stair at the top, x=${top.x}`);
+  });
+
+  it("lands the Duplex walking line on the first tread", () => {
+    // Stored IfcWalkingLine for Duplex stair :151086. Z already spans the
+    // flight, but the plan line is short, so the ends are vertical columns.
+    const walk = [
+      { x: 7.852, y: -11.225, z: 0 },
+      { x: 7.847, y: -11.225, z: 0.153 },
+      { x: 7.846, y: -11.225, z: 0.305 },
+      { x: 7.851, y: -11.192, z: 0.458 },
+      { x: 7.85, y: -11.005, z: 0.61 },
+      { x: 7.849, y: -10.817, z: 0.763 },
+      { x: 7.848, y: -10.63, z: 0.915 },
+      { x: 7.851, y: -8.895, z: 2.44 },
+      { x: 7.851, y: -8.708, z: 2.593 },
+      { x: 7.848, y: -8.636, z: 2.745 },
+      { x: 7.844, y: -8.636, z: 2.898 },
+      { x: 7.841, y: -8.635, z: 3.05 },
+    ];
+    const poly = [
+      { x: 7.32, y: -11.83 },
+      { x: 8.38, y: -11.83 },
+      { x: 8.38, y: -8.02 },
+      { x: 7.32, y: -8.02 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 7.85, y: -11.2 },
+      to: { x: 7.84, y: -8.6 },
+      elevFrom: 0,
+      elevTo: 3.1,
+      walkPath: walk,
+      stairPolygon: poly,
+    });
+    const low = hop[0]!;
+    assert.ok(Math.abs(low.z) < 0.05, `low z=${low.z}`);
+    assert.ok(low.y < -11.55, `still short of the first tread, y=${low.y}`);
+    assert.ok(low.y > -11.83, `past the stair, y=${low.y}`);
+    const top = hop[hop.length - 1]!;
+    assert.ok(top.y > -8.35, `top still on the column, y=${top.y}`);
+    assert.ok(top.y < -8.02, `past the top of the stair, y=${top.y}`);
+  });
+
+  it("keeps an authored walking line straight", () => {
+    const walk = [
+      { x: 7.85, y: -11.22, z: 0 },
+      { x: 7.85, y: -10.6, z: 0.6 },
+      { x: 7.79, y: -10.1, z: 1.37 },
+      { x: 7.85, y: -9.4, z: 2.0 },
+      { x: 7.85, y: -8.64, z: 3.05 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 7.85, y: -11 },
+      to: { x: 7.85, y: -8.6 },
+      elevFrom: 0,
+      elevTo: 3.05,
+      walkPath: walk,
+      walkPathMethod: "ifc_walking_line",
+    });
+    const xs = hop.map((p) => p.x);
+    const span = Math.max(...xs) - Math.min(...xs);
+    assert.ok(span < 0.02, `authored line still hitched, span=${span}`);
+  });
+
+  it("keeps a turn in an authored walking line", () => {
+    const walk = [
+      { x: 0, y: 0, z: 0 },
+      { x: 0, y: 1, z: 1 },
+      { x: 0, y: 2, z: 2 },
+      { x: 1, y: 2, z: 2 },
+      { x: 2, y: 2, z: 3 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 2, y: 2 },
+      elevFrom: 0,
+      elevTo: 3,
+      walkPath: walk,
+      walkPathMethod: "ifc_walking_line",
+    });
+    const corner = hop.find((p) => Math.abs(p.z - 2) < 0.05);
+    assert.ok(corner, "landing sample missing");
+    assert.ok(Math.abs(corner!.x) < 0.15, `turn was flattened, x=${corner!.x}`);
+    assert.ok(Math.abs(corner!.y - 2) < 0.15, `turn was flattened, y=${corner!.y}`);
+  });
+
+  it("stops a stub unroll on the stair outline", () => {
+    const walk = [
+      { x: 0, y: 0, z: 0 },
+      { x: 0, y: 0, z: 0.2 },
+      { x: 0, y: 0, z: 0.4 },
+      { x: 0.3, y: 0, z: 0.6 },
+      { x: 0.6, y: 0, z: 0.8 },
+      { x: 0.9, y: 0, z: 1.0 },
+    ];
+    const poly = [
+      { x: -0.15, y: -1 },
+      { x: 2, y: -1 },
+      { x: 2, y: 1 },
+      { x: -0.15, y: 1 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 0.9, y: 0 },
+      elevFrom: 0,
+      elevTo: 1,
+      walkPath: walk,
+      stairPolygon: poly,
+    });
+    assert.ok(hop[0]!.x <= -0.15 + 0.02, `expected the stair edge, x=${hop[0]!.x}`);
+    assert.ok(hop[0]!.x > -0.4, `ran past the stair, x=${hop[0]!.x}`);
+    assert.ok(hop[0]!.z > 0.05, `should stop on the tread edge, not the floor, z=${hop[0]!.z}`);
+  });
+
+  it("keeps nosings below the storey slab as the flight bottom", () => {
+    const walk = [
+      { x: 0, y: 0, z: 0 },
+      { x: 0.28, y: 0, z: 0.17 },
+      { x: 0.56, y: 0, z: 0.34 },
+      { x: 0.84, y: 0, z: 0.51 },
+      { x: 1.12, y: 0, z: 0.8 },
+      { x: 2.2, y: 0, z: 2.6 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 2.2, y: 0 },
+      elevFrom: 0.8,
+      elevTo: 2.8,
+      walkPath: walk,
+    });
+    assert.equal(hop[0]!.z, 0);
+    assert.ok(hop[hop.length - 1]!.z >= 2.6);
+  });
+
+  it("retargets floor runs from the space centroid to the stair tip", () => {
+    const entry = retargetFloorRunToStairEnd(
+      [
+        { x: 0, y: 0 },
+        { x: 0, y: 4 },
+        { x: 5, y: 5 }, // centroid landing
+      ],
+      { x: 1, y: 5 }, // stair tip
+      "entry",
+    );
+    assert.deepEqual(entry[entry.length - 1], { x: 1, y: 5 });
+    assert.deepEqual(entry[0], { x: 0, y: 0 });
+    // Sideways centroid→tip bend is trimmed; keep a clean approach.
+    assert.equal(entry.length, 2);
+    assert.deepEqual(entry[1], { x: 1, y: 5 });
+
+    const exit = retargetFloorRunToStairEnd(
+      [
+        { x: 5, y: 5 }, // centroid
+        { x: 8, y: 5 },
+        { x: 8, y: 0 },
+      ],
+      { x: 3, y: 5 },
+      "exit",
+    );
+    assert.deepEqual(exit[0], { x: 3, y: 5 });
+    assert.deepEqual(exit[exit.length - 1], { x: 8, y: 0 });
+  });
+
+  it("trims a side-approach dogleg so the floor meets the stair tip cleanly", () => {
+    // Navmesh skims the side of the flight then lands on a centroid — a bare
+    // tip-swap left a sharp S into the red shaft. Trim should drop the side
+    // vertices and connect straight to the middle-bottom tip.
+    const entry = retargetFloorRunToStairEnd(
+      [
+        { x: -4, y: 0 },
+        { x: 3, y: 0 },
+        { x: 3, y: 0.4 }, // side of stair
+        { x: 2.5, y: 0.5 }, // centroid
+      ],
+      { x: 0.1, y: 0.5 }, // walk-path tip at middle bottom
+      "entry",
+    );
+    assert.deepEqual(entry[entry.length - 1], { x: 0.1, y: 0.5 });
+    assert.deepEqual(entry[0], { x: -4, y: 0 });
+    assert.equal(entry.length, 2);
+  });
+
+  it("adds a visual splice between navmesh cross-storey segments", () => {
+    const multi: FootprintsDocument = {
+      ...footprints,
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 3.5 },
+      ],
+      stairs: [
+        {
+          global_id: "ST1",
+          name: "Stair",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 0, y: 4 },
+            { x: 8, y: 4 },
+            { x: 8, y: 6 },
+            { x: 0, y: 6 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 1, y: 5, z: 0 },
+            { x: 3, y: 5, z: 1 },
+            { x: 5, y: 4, z: 2 },
+            { x: 7, y: 5, z: 3.5 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        {
+          storeyId: "S2",
+          points: [
+            { x: 2, y: 8 },
+            { x: 2, y: 5 },
+          ],
+        },
+        {
+          storeyId: "S1",
+          points: [
+            { x: 6, y: 5 },
+            { x: 6, y: 1 },
+          ],
+        },
+      ],
+      graphNodeIds: ["space:A", "stair:ST1", "space:B"],
+      footprints: multi,
+      modelBounds: { ...localBounds, maxY: 8 },
+    });
+    assert.ok(tubes);
+    assert.equal(tubes!.length, 3, "floor + stair + floor as separate coloured tubes");
+    assert.deepEqual(
+      tubes!.map((s) => s.role),
+      ["floor", "stair", "floor"],
+    );
+    const splice = tubes!.flatMap((s) => s.points);
+    assert.ok(splice.length >= 6, "floor runs and walk path appear together");
+    // Continuous height between the two storeys.
+    assert.ok(Math.abs(splice[0]!.y - splice[splice.length - 1]!.y) > 2);
+    // Walk path bends in plan (Three x tracks IFC x) — not a single straight axis.
+    const xs = splice.map((p) => p.x);
+    assert.ok(Math.max(...xs) - Math.min(...xs) > 2);
+    // Entry floor should aim at the stair tip (x≈1), not the old centroid landing (x=2).
+    assert.ok(
+      splice.some((p) => Math.abs(p.x - 1) < 0.2),
+      "tube should pass the stair entry tip",
+    );
+  });
+
+  it("uses a vertical shaft when walk_path is missing and plan tips coincide", () => {
+    // Same landing XY on both floors (typical no-walk_path stair centroid) →
+    // red shaft is a vertical pole; floors still meet its tips.
+    const multi: FootprintsDocument = {
+      ...footprints,
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 3.5 },
+      ],
+      stairs: [
+        {
+          global_id: "ST1",
+          name: "Stair",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 4, y: 4 },
+            { x: 6, y: 4 },
+            { x: 6, y: 6 },
+            { x: 4, y: 6 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        {
+          storeyId: "S2",
+          points: [
+            { x: 0, y: 8 },
+            { x: 5, y: 5 }, // shared stair tip
+          ],
+        },
+        {
+          storeyId: "S1",
+          points: [
+            { x: 5, y: 5 },
+            { x: 0, y: 1 },
+          ],
+        },
+      ],
+      graphNodeIds: ["space:A", "stair:ST1", "space:B"],
+      footprints: multi,
+      modelBounds: { ...localBounds, maxY: 8 },
+    });
+    assert.ok(tubes);
+    assert.deepEqual(
+      tubes!.map((s) => s.role),
+      ["floor", "stair", "floor"],
+    );
+    const entry = tubes![0]!.points;
+    const shaft = tubes![1]!.points;
+    const tip = entry[entry.length - 1]!;
+    assert.ok(Math.abs(tip.x - shaft[0]!.x) < 0.05);
+    assert.ok(Math.abs(tip.y - shaft[0]!.y) < 0.05);
+    // Vertical: every shaft sample shares plan XY (Three x/z); only height differs.
+    const sx = shaft[0]!.x;
+    const sz = shaft[0]!.z;
+    for (const p of shaft) {
+      assert.ok(Math.abs(p.x - sx) < 0.05 && Math.abs(p.z - sz) < 0.05);
+    }
+    assert.ok(Math.abs(shaft[0]!.y - shaft[shaft.length - 1]!.y) > 2);
+  });
+
+  it("retargets floor runs onto lift shaft tips (no walk path)", () => {
+    // Lift hop: floor paths wander to a room centroid; blue should still aim
+    // at the shaft tips (hop endpoints), same idea as walk-path tips.
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        {
+          storeyId: "S2",
+          points: [
+            { x: 0, y: 0 },
+            { x: 9, y: 9 }, // centroid junk — should be replaced at the tip
+          ],
+        },
+        {
+          storeyId: "S1",
+          points: [
+            { x: 9, y: 9 },
+            { x: 0, y: 0 },
+          ],
+        },
+      ],
+      graphNodeIds: ["space:A", "lift:L1", "space:B"],
+      footprints: {
+        ...footprints,
+        storeys: [
+          { global_id: "S1", name: "L1", elevation: 0 },
+          { global_id: "S2", name: "L2", elevation: 3.5 },
+        ],
+      },
+      modelBounds: { ...localBounds, maxY: 8 },
+    });
+    assert.ok(tubes);
+    assert.deepEqual(
+      tubes!.map((s) => s.role),
+      ["floor", "stair", "floor"],
+    );
+    const entry = tubes![0]!.points;
+    const shaft = tubes![1]!.points;
+    // Entry floor ends at the upper shaft tip (last nav point before hop = 9,9).
+    assert.ok(Math.abs(entry[entry.length - 1]!.x - 9) < 0.2);
+    assert.ok(Math.abs(entry[entry.length - 1]!.y - shaft[0]!.y) < 0.05);
+    // Shaft is essentially vertical in plan.
+    assert.ok(Math.abs(shaft[0]!.x - shaft[shaft.length - 1]!.x) < 0.2);
+  });
+
+  it("chains stacked flights into one continuous shaft tube", () => {
+    // Stacked flights in one shaft: each IfcStair only spans one storey pair.
+    // Middle landing is a single connector point (real multi-storey paths do this).
+    const multi: FootprintsDocument = {
+      ...footprints,
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 3.5 },
+        { global_id: "S3", name: "L3", elevation: 7 },
+      ],
+      stairs: [
+        {
+          global_id: "ST_UPPER",
+          name: "Upper",
+          storey_global_id: "S2",
+          polygon: [
+            { x: 0, y: 4 },
+            { x: 4, y: 4 },
+            { x: 4, y: 6 },
+            { x: 0, y: 6 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 1, y: 5, z: 3.5 },
+            { x: 2, y: 5, z: 5 },
+            { x: 3, y: 5, z: 7 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+        {
+          global_id: "ST_LOWER",
+          name: "Lower",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 0, y: 4 },
+            { x: 4, y: 4 },
+            { x: 4, y: 6 },
+            { x: 0, y: 6 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 1, y: 5, z: 0 },
+            { x: 2, y: 5, z: 1.75 },
+            { x: 3, y: 5, z: 3.5 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        {
+          storeyId: "S3",
+          points: [
+            { x: 1, y: 8 },
+            { x: 1, y: 5 },
+          ],
+        },
+        // Landing only — previously dropped, which collapsed two hops into one.
+        { storeyId: "S2", points: [{ x: 2, y: 5 }] },
+        {
+          storeyId: "S1",
+          points: [
+            { x: 3, y: 5 },
+            { x: 3, y: 1 },
+          ],
+        },
+      ],
+      // graphNodeIds only lists one stair (deduped) — hop matching must use Z.
+      graphNodeIds: ["space:A", "stair:ST_UPPER", "space:B"],
+      footprints: multi,
+      modelBounds: { ...localBounds, maxY: 12 },
+    });
+    assert.ok(tubes);
+    // Floor + one red shaft (stacked flights) + floor.
+    assert.equal(tubes!.length, 3, `expected floor/stair/floor, got ${tubes!.length}`);
+    assert.equal(tubes!.filter((s) => s.role === "stair").length, 1);
+    const shaft = tubes!.flatMap((s) => s.points);
+    assert.ok(shaft.length >= 8, "floors and both flights appear together");
+    // Continuous height from L3 band down to L1 band.
+    assert.ok(Math.abs(shaft[0]!.y - shaft[shaft.length - 1]!.y) > 4);
+
+    const upper = stairForVerticalHop(
+      multi,
+      { x: 1, y: 5 },
+      { x: 2, y: 5 },
+      7,
+      3.5,
+      "stair:ST_UPPER",
+    );
+    const lower = stairForVerticalHop(
+      multi,
+      { x: 2, y: 5 },
+      { x: 3, y: 5 },
+      3.5,
+      0,
+      null,
+    );
+    assert.equal(upper?.global_id, "ST_UPPER");
+    assert.equal(lower?.global_id, "ST_LOWER");
+
+    const clipped = clipWalkPathToElevations(
+      multi.stairs![0]!.walk_path!,
+      7,
+      3.5,
+    );
+    assert.ok(clipped.every((p) => p.z >= 3.0 && p.z <= 7.5));
   });
 
   it("lifts Nordic-style survey elevations onto the mesh (not mm crush)", () => {

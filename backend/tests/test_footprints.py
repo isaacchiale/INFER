@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.main import create_app
+from app.schemas.footprints import StoreyFootprintMeta
 from app.services import footprints as footprints_service
 
 FIXTURE = Path(__file__).parent / "fixtures" / "minimal.ifc"
@@ -261,6 +262,95 @@ def test_footprints_furniture_placement_bbox_and_tiny_items_dropped(tmp_path, mo
     assert footprints_service._furniture_footprint({}, f, desk, []) is None
 
 
+def test_railing_sliced_per_storey_not_cloned_or_dilated(monkeypatch):
+    """Multi-storey railing → one hull per walk band from that band's mesh only."""
+    # Continuous vertical slab from L1 into L2 (same XY). Plus a separate
+    # panel only in the L2 band at x=2..3 — proves we don't clone the L1 plan.
+    verts = [
+        # Tall face x=0..1, y=0..0.05, z=0.5..4.5 (spans both walk bands)
+        (0.0, 0.0, 0.5),
+        (1.0, 0.0, 0.5),
+        (1.0, 0.05, 0.5),
+        (0.0, 0.05, 0.5),
+        (0.0, 0.0, 4.5),
+        (1.0, 0.0, 4.5),
+        (1.0, 0.05, 4.5),
+        (0.0, 0.05, 4.5),
+        # L2-only panel
+        (2.0, 0.0, 3.5),
+        (3.0, 0.0, 3.5),
+        (3.0, 0.05, 3.5),
+        (2.0, 0.05, 3.5),
+        (2.0, 0.0, 4.5),
+        (3.0, 0.0, 4.5),
+        (3.0, 0.05, 4.5),
+        (2.0, 0.05, 4.5),
+    ]
+    faces = [
+        # Side quads of tall slab (as tris) — verts outside a band must not
+        # inflate that band's hull via unclipped face corners.
+        (0, 1, 5),
+        (0, 5, 4),
+        (1, 2, 6),
+        (1, 6, 5),
+        (2, 3, 7),
+        (2, 7, 6),
+        (3, 0, 4),
+        (3, 4, 7),
+        (8, 9, 10),
+        (8, 10, 11),
+        (12, 13, 14),
+        (12, 14, 15),
+    ]
+    storeys = [
+        StoreyFootprintMeta(global_id="S1", name="L1", elevation=0.0),
+        StoreyFootprintMeta(global_id="S2", name="L2", elevation=3.1),
+    ]
+
+    class _Rail:
+        GlobalId = "RAIL1"
+        Name = "Guard"
+
+    monkeypatch.setattr(
+        footprints_service,
+        "_mesh_verts_faces",
+        lambda index, element: (verts, faces),
+    )
+    monkeypatch.setattr(
+        footprints_service,
+        "_furniture_z_extent_m",
+        lambda index, ifc, item: (0.5, 4.5),
+    )
+    fps = footprints_service._railing_footprints({}, None, _Rail(), storeys)
+
+    assert len(fps) == 2
+    by_storey = {fp.storey_global_id: fp for fp in fps}
+    assert set(by_storey) == {"S1", "S2"}
+    xs1 = [p.x for p in by_storey["S1"].polygon]
+    xs2 = [p.x for p in by_storey["S2"].polygon]
+    assert max(xs1) < 1.5  # L1: tall slab only
+    assert max(xs2) > 2.5  # L2: slab + L2 panel
+    assert min(xs2) < 0.5
+    # Not dilated — still ~5 cm deep on L1.
+    ys1 = [p.y for p in by_storey["S1"].polygon]
+    assert max(ys1) - min(ys1) < 0.2
+
+
+def test_mesh_xy_z_band_clips_tall_faces():
+    """Verts above the band must not enter the plan sample."""
+    # One triangle: base at z=0.5 (in L1 band), tip at z=4 (above L1 band).
+    verts = [
+        (0.0, 0.0, 0.5),
+        (1.0, 0.0, 0.5),
+        (10.0, 0.0, 4.0),  # far XY only at high Z
+    ]
+    faces = [(0, 1, 2)]
+    # L1 walk band ≈ [0.15, 2.10]
+    xy = footprints_service._mesh_xy_in_z_band(verts, faces, 0.15, 2.10)
+    assert xy
+    assert max(p[0] for p in xy) < 6.0  # clipped, not the tip at x=10
+
+
 def test_furniture_outline_preserves_l_shape_concavity(tmp_path, monkeypatch):
     """Furniture mesh outline must keep L indents — not fill them with a hull."""
     ifc_path = tmp_path / "l_desk.ifc"
@@ -316,6 +406,77 @@ def test_furniture_outline_preserves_l_shape_concavity(tmp_path, monkeypatch):
     assert footprints_service._point_in_ring(1.0, 4.0, exterior)
     assert footprints_service._point_in_ring(4.0, 1.0, exterior)
     assert not footprints_service._point_in_ring(4.0, 4.0, exterior)
+
+
+def test_furniture_thin_desk_top_survives_same_z_bucket(tmp_path, monkeypatch):
+    """Desk top + underside ~2 cm apart must still yield the worksurface.
+
+    Trapelo Floor 1/3 Abak desks vanished on the plan when top and underside
+    rounded into one 0.1 m Z bucket and edge-counting cancelled every plan
+    edge; Floor 2 only looked right because its absolute Z straddled the
+    rounding boundary. Privacy-screen cubicles elsewhere must still keep the
+    chair well empty (no full-mesh hull).
+    """
+    ifc_path = tmp_path / "thin_desk.ifc"
+    f = ifcopenshell.file(schema="IFC4")
+    project = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcProject", name="T")
+    ifcopenshell.api.run("unit.assign_unit", f, length={"is_metric": True, "raw": "METERS"})
+    site = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcSite", name="S")
+    building = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcBuilding", name="B")
+    storey = ifcopenshell.api.run(
+        "root.create_entity", f, ifc_class="IfcBuildingStorey", name="L1"
+    )
+    storey.Elevation = 0.0
+    ifcopenshell.api.run("aggregate.assign_object", f, relating_object=project, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", f, relating_object=site, products=[building])
+    ifcopenshell.api.run(
+        "aggregate.assign_object", f, relating_object=building, products=[storey]
+    )
+    desk = ifcopenshell.api.run(
+        "root.create_entity", f, ifc_class="IfcFurnishingElement", name="ThinDesk"
+    )
+    ifcopenshell.api.run(
+        "spatial.assign_container", f, relating_structure=storey, products=[desk]
+    )
+    f.write(str(ifc_path))
+
+    # Top at z=0.75, underside at z=0.73 — same decimetre bucket (0.8).
+    # Both wind with +Z so a sign-only split cannot save them either.
+    verts = [
+        (0.0, 0.0, 0.75),
+        (2.0, 0.0, 0.75),
+        (2.0, 1.0, 0.75),
+        (0.0, 1.0, 0.75),
+        (0.0, 0.0, 0.73),
+        (2.0, 0.0, 0.73),
+        (2.0, 1.0, 0.73),
+        (0.0, 1.0, 0.73),
+    ]
+    faces = [
+        (0, 1, 2),
+        (0, 2, 3),
+        (4, 5, 6),
+        (4, 6, 7),
+    ]
+    monkeypatch.setattr(
+        footprints_service, "_mesh_verts_faces", lambda index, element: (verts, faces)
+    )
+
+    from app.schemas.footprints import StoreyFootprintMeta
+
+    storeys = [StoreyFootprintMeta(global_id=storey.GlobalId, name="L1", elevation=0.0)]
+    fp = footprints_service._furniture_footprint({}, f, desk, storeys)
+    assert fp is not None
+    rings = [(fp.polygon, fp.holes)] + [(part, []) for part in fp.parts]
+    total = 0.0
+    for exterior, _holes in rings:
+        poly = [(p.x, p.y) for p in exterior]
+        total += abs(footprints_service._signed_area(poly))
+    assert total > 1.5, f"desk worksurface missing after Z-bucket cancel, area={total:.3f}"
+    assert footprints_service._point_in_ring(1.0, 0.5, [(p.x, p.y) for p in fp.polygon]) or any(
+        footprints_service._point_in_ring(1.0, 0.5, [(p.x, p.y) for p in part])
+        for part in fp.parts
+    )
 
 
 def test_furniture_cubicle_screens_keep_true_occupancy(tmp_path, monkeypatch):

@@ -2,6 +2,9 @@
 
 export type Point2D = { x: number; y: number };
 
+/** IFC world metres, Z up — stair walk centreline samples. */
+export type Point3D = { x: number; y: number; z: number };
+
 export type SpaceFootprint = {
   global_id: string;
   name: string;
@@ -68,6 +71,17 @@ export type StairFootprint = {
   polygon: Point2D[];
   incomplete: boolean;
   method: "ifc_mesh_xy_hull" | "ifc_placement_bbox" | "unavailable";
+  /**
+   * Ordered bottom→top walk centreline (IFC metres). Used to draw the 3D
+   * route tube along the stair. Optional on older footprints.json.
+   */
+  walk_path?: Point3D[];
+  walk_path_method?:
+    | "ifc_walking_line"
+    | "mesh_risers"
+    | "mesh_treads"
+    | "mesh_tread_slices"
+    | "unavailable";
 };
 
 export type WallFootprint = {
@@ -106,6 +120,9 @@ export type FootprintsDocument = {
   stairs?: StairFootprint[];
   /** Optional for older footprints.json built before wall-strip heal. */
   walls?: WallFootprint[];
-  /** Optional for older footprints.json built before furniture obstacle extraction. */
+  /**
+   * Optional for older footprints.json built before furniture obstacle
+   * extraction. Includes IfcFurnishingElement and IfcRailing (guardrails).
+   */
   furniture?: FurnitureFootprint[];
 };

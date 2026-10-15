@@ -84,11 +84,16 @@ export type ThatOpenRuntime = {
   /** Inverse coordination matrix (column-major); undoes COORDINATE_TO_ORIGIN. */
   getCoordinationInverse: () => number[] | null;
   /**
-   * Show or clear the active-storey route tube (Three world metres).
+   * Show or clear the route tube (Three world metres).
    * Pass null or fewer than 2 points to remove.
+   * Segments may carry `role: "floor" | "stair"` (blue vs red).
    */
   setRouteTube: (
     polylines:
+      | Array<{
+          points: Array<{ x: number; y: number; z: number }>;
+          role?: "floor" | "stair";
+        }>
       | Array<Array<{ x: number; y: number; z: number }>>
       | Array<{ x: number; y: number; z: number }>
       | null,
@@ -152,13 +157,18 @@ type CoordInverseFn = (m: number[] | null) => void;
 const FLY_SPEED = 12; // metres per second
 const FLY_FAST_MULT = 2.5; // hold Ctrl to go faster
 
-/** Route tube radius (metres). */
-const ROUTE_TUBE_RADIUS_M = 0.3;
-/** Tube radial / tubular segments. */
-const ROUTE_TUBE_RADIAL = 8;
-const ROUTE_TUBE_TUBULAR_PER_M = 4;
+/** Route tube radius (metres). Keep under stair clear width so the red shaft
+ * does not swallow handrails when the walk centreline sits slightly off-centre. */
+const ROUTE_TUBE_RADIUS_M = 0.14;
+/** Tube radial / tubular segments. Higher tubular density keeps bends round
+ * instead of faceted ribbons when the path turns. */
+const ROUTE_TUBE_RADIAL = 10;
+const ROUTE_TUBE_TUBULAR_PER_M = 12;
 /** Cap polyline density for TubeGeometry cost. */
 const ROUTE_TUBE_MAX_POINTS = 400;
+/** Chamfer vertices sharper than this before building the tube curve. */
+const TUBE_CHAMFER_MAX_ANGLE = Math.PI / 4;
+const TUBE_CHAMFER_INSET_M = 0.32;
 
 /**
  * Small vertical-gradient canvas texture for the 3D viewport background —
@@ -377,12 +387,16 @@ export async function createThatOpenRuntime(
     }
   };
 
-  const addTubeMesh = (points: Array<{ x: number; y: number; z: number }>) => {
+  const addTubeMesh = (
+    points: Array<{ x: number; y: number; z: number }>,
+    role: "floor" | "stair" = "floor",
+  ) => {
     const simplified = simplifyPolyline(points, ROUTE_TUBE_MAX_POINTS);
     if (simplified.length < 2) return;
 
     const curvePts = simplified.map((p) => new THREE.Vector3(p.x, p.y, p.z));
-    // Deduplicate consecutive identical points (breaks CatmullRom).
+    // Deduplicate consecutive identical points (zero-length segments break
+    // TubeGeometry frames).
     const unique: THREE.Vector3[] = [curvePts[0]!];
     for (let i = 1; i < curvePts.length; i++) {
       if (unique[unique.length - 1]!.distanceToSquared(curvePts[i]!) > 1e-8) {
@@ -391,7 +405,22 @@ export async function createThatOpenRuntime(
     }
     if (unique.length < 2) return;
 
-    const curve = new THREE.CatmullRomCurve3(unique, false, "centripetal");
+    // Always bevel acute corners first — TubeGeometry's Frenet frame folds
+    // into a flat ribbon at raw 80–90° kinks (the "strange" faceted look).
+    const chamfered = chamferPolyline3(unique, TUBE_CHAMFER_MAX_ANGLE, TUBE_CHAMFER_INSET_M);
+    if (chamfered.length < 2) return;
+
+    // Stairs stay on the walk centreline. CatmullRom on a "gentle" flight
+    // bows between samples and dives into the treads before the bottom step;
+    // only flights with a sharp turn used to skip that curve, which is why
+    // some stairs looked right and others curved down early. Floor runs
+    // still use the smooth curve.
+    let curve: THREE.Curve<THREE.Vector3>;
+    if (role === "stair") {
+      curve = polylineCurve3(chamfered);
+    } else {
+      curve = new THREE.CatmullRomCurve3(chamfered, false, "centripetal");
+    }
     const length = Math.max(curve.getLength(), 0.5);
     const tubular = Math.max(
       12,
@@ -404,8 +433,9 @@ export async function createThatOpenRuntime(
       ROUTE_TUBE_RADIAL,
       false,
     );
+    const hex = role === "stair" ? LEGEND.routeStair : LEGEND.route;
     const material = new THREE.MeshBasicMaterial({
-      color: parseInt(LEGEND.route.replace("#", ""), 16),
+      color: parseInt(hex.replace("#", ""), 16),
       transparent: true,
       opacity: 0.85,
       depthWrite: false,
@@ -413,12 +443,17 @@ export async function createThatOpenRuntime(
     const mesh = new THREE.Mesh(geometry, material);
     mesh.renderOrder = 10;
     mesh.frustumCulled = false;
-    mesh.name = "infer-route-tube-mesh";
+    mesh.name =
+      role === "stair" ? "infer-route-tube-stair" : "infer-route-tube-mesh";
     routeTubeGroup.add(mesh);
   };
 
   const setRouteTube = (
     polylines:
+      | Array<{
+          points: Array<{ x: number; y: number; z: number }>;
+          role?: "floor" | "stair";
+        }>
       | Array<Array<{ x: number; y: number; z: number }>>
       | Array<{ x: number; y: number; z: number }>
       | null,
@@ -428,15 +463,35 @@ export async function createThatOpenRuntime(
       routeTubeGroup.visible = false;
       return;
     }
-    // Legacy: flat point list → one tube. New: one tube per storey polyline.
-    const segments: Array<Array<{ x: number; y: number; z: number }>> =
+    const first = polylines[0] as {
+      x?: number;
+      points?: unknown;
+      role?: "floor" | "stair";
+    };
+    // Typed segments: { points, role }[]
+    if (first && Array.isArray(first.points)) {
+      for (const seg of polylines as Array<{
+        points: Array<{ x: number; y: number; z: number }>;
+        role?: "floor" | "stair";
+      }>) {
+        if (seg.points.length >= 2) addTubeMesh(seg.points, seg.role ?? "floor");
+      }
+    } else if (
       Array.isArray(polylines[0]) &&
       typeof (polylines[0] as { x?: number }).x !== "number"
-        ? (polylines as Array<Array<{ x: number; y: number; z: number }>>)
-        : [polylines as Array<{ x: number; y: number; z: number }>];
-
-    for (const pts of segments) {
-      if (pts.length >= 2) addTubeMesh(pts);
+    ) {
+      // Legacy: one tube per bare polyline.
+      for (const pts of polylines as Array<
+        Array<{ x: number; y: number; z: number }>
+      >) {
+        if (pts.length >= 2) addTubeMesh(pts, "floor");
+      }
+    } else {
+      // Legacy: flat point list → one tube.
+      addTubeMesh(
+        polylines as Array<{ x: number; y: number; z: number }>,
+        "floor",
+      );
     }
     routeTubeGroup.visible = routeTubeGroup.children.length > 0;
   };
@@ -592,19 +647,21 @@ export async function createThatOpenRuntime(
     }
     applyMaterialClipping(planes);
 
-    // Explicitly hide ceiling / roof categories so we don't look "through" culled faces.
+    // Hide ceilings/roofs (open-top plate) and IfcSpace volumes — AREA_GFA
+    // boxes are full-height and dominate the isolate view when left on.
     try {
       for (const model of fragments.list.values()) {
         await model.setVisible(undefined, true);
-        const ceilingCats = await model.getItemsOfCategories([
+        const hideCats = await model.getItemsOfCategories([
           /COVERING/i,
           /ROOF/i,
+          /SPACE/i,
         ]);
-        const ceilingIds = Object.values(ceilingCats).flat();
-        if (ceilingIds.length) await model.setVisible(ceilingIds, false);
+        const hideIds = Object.values(hideCats).flat();
+        if (hideIds.length) await model.setVisible(hideIds, false);
       }
     } catch (err) {
-      console.warn("Ceiling hide failed", err);
+      console.warn("Storey-isolate category hide failed", err);
     }
 
     void fragments.core.update(true);
@@ -1367,6 +1424,53 @@ function applyOrbitControlTuning(controls: {
   controls.minDistance = 1;
   controls.maxDistance = 10_000;
   controls.truckSpeed = 2;
+}
+
+/** Straight segments through every control point (no Catmull-Rom overshoot). */
+function polylineCurve3(points: THREE.Vector3[]): THREE.CurvePath<THREE.Vector3> {
+  const path = new THREE.CurvePath<THREE.Vector3>();
+  for (let i = 0; i < points.length - 1; i++) {
+    path.add(new THREE.LineCurve3(points[i]!, points[i + 1]!));
+  }
+  return path;
+}
+
+/**
+ * Replace vertices whose incoming/outgoing angle is sharper than `maxAngle`
+ * with a short bevel so TubeGeometry doesn't collapse at U-turn landings.
+ */
+function chamferPolyline3(
+  points: THREE.Vector3[],
+  maxAngle: number,
+  inset: number,
+): THREE.Vector3[] {
+  if (points.length < 3 || inset <= 0) return points;
+  const out: THREE.Vector3[] = [points[0]!.clone()];
+  for (let i = 1; i < points.length - 1; i++) {
+    const prev = points[i - 1]!;
+    const cur = points[i]!;
+    const next = points[i + 1]!;
+    const a = new THREE.Vector3().subVectors(cur, prev);
+    const b = new THREE.Vector3().subVectors(next, cur);
+    const la = a.length();
+    const lb = b.length();
+    if (la < 1e-6 || lb < 1e-6) {
+      out.push(cur.clone());
+      continue;
+    }
+    const cos = a.dot(b) / (la * lb);
+    const ang = Math.acos(Math.min(1, Math.max(-1, cos)));
+    if (ang <= maxAngle) {
+      out.push(cur.clone());
+      continue;
+    }
+    const t0 = Math.min(inset, la * 0.45) / la;
+    const t1 = Math.min(inset, lb * 0.45) / lb;
+    out.push(new THREE.Vector3().lerpVectors(prev, cur, 1 - t0));
+    out.push(new THREE.Vector3().lerpVectors(cur, next, t1));
+  }
+  out.push(points[points.length - 1]!.clone());
+  return out;
 }
 
 /** Keep endpoints; stride-sample the middle when over maxCount. */
