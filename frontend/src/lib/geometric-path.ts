@@ -5,10 +5,10 @@
  * Intermediate space centroids are skipped: only the route start/end spaces
  * use centroids; between portals we go door→door / door→opening / opening→opening
  * (and stair/lift) inside the intervening space polygon via grid A* (0.1 m cells,
- * step cost inversely proportional to wall clearance, no string-pull). Clearance
- * uses the IfcSpace exterior/holes plus overlapping IfcWall footprints inside the
- * space so routes do not cut through interior walls. Graph topology routing
- * is unchanged.
+ * step cost inversely proportional to wall clearance, then string-pull + corner
+ * fillets). Clearance uses the IfcSpace exterior/holes plus overlapping IfcWall /
+ * furniture footprints inside the space so routes do not cut through interiors.
+ * Graph topology routing is unchanged.
  */
 
 import type {
@@ -449,6 +449,18 @@ export function doorwayVoidsInSpace(
   return out;
 }
 
+/**
+ * IfcWall solids that overlap a space — used to erase space∩wall from the
+ * navmesh wash (clipped to the space) and to reject pins on wall footprint.
+ * Walls that miss the space are omitted.
+ */
+export function walkableWallCutouts(
+  footprints: FootprintsDocument,
+  space: SpaceFootprint,
+): Point2D[][] {
+  return wallsOverlappingSpace(footprints, space).filter((w) => w.length >= 3);
+}
+
 /** Local A* inside a space, including overlapping IfcWall and furniture obstacles. */
 function localPathInSpace(
   start: Point2D,
@@ -765,7 +777,14 @@ function astarInPolygon(
       }
       raw.push(outStart);
       raw.reverse();
-      const smoothed = simplifyLocalPath(raw, polygon, holes, obstacles, doorwayVoids);
+      const pulled = simplifyLocalPath(raw, polygon, holes, obstacles, doorwayVoids);
+      const smoothed = filletLocalPathCorners(
+        pulled,
+        polygon,
+        holes,
+        obstacles,
+        doorwayVoids,
+      );
       return { points: smoothed, reached: true };
     }
     for (const [dc, dr] of neighbors) {
@@ -882,6 +901,15 @@ function rawSegmentCost(
 /** A straight shortcut may cost a bit more than the grid walk before it's rejected. */
 const SIMPLIFY_COST_TOLERANCE = 1.15;
 
+/** Biggest circular fillet on a string-pulled corner (metres). */
+const LOCAL_FILLET_MAX_R_M = 1.6;
+/** Ignore heading changes smaller than this — already "straight enough". */
+const LOCAL_FILLET_MIN_TURN_RAD = (22 * Math.PI) / 180;
+/** Each corner may eat at most this fraction of either adjacent edge. */
+const LOCAL_FILLET_EDGE_FRACTION = 0.4;
+/** Keep this much clearance after the fillet cuts toward the inner wall. */
+const LOCAL_FILLET_CLEAR_KEEP_M = 0.15;
+
 /**
  * Greedy string-pulling: collapses a blocky grid-cell walk into the fewest
  * straight segments that stay in free space AND don't meaningfully raise
@@ -921,6 +949,148 @@ function simplifyLocalPath(
     i = j;
   }
   return result;
+}
+
+function samplesFree(
+  samples: Point2D[],
+  polygon: Point2D[],
+  holes?: Point2D[][],
+  obstacles?: Point2D[][],
+  doorwayVoids?: Point2D[][],
+): boolean {
+  for (const p of samples) {
+    const inVoid = doorwayVoids?.some((v) => v.length >= 3 && pointInPolygon(p.x, p.y, v));
+    if (!inVoid && !pointInSpace(p.x, p.y, polygon, holes)) return false;
+    if (pointInObstacles(p.x, p.y, obstacles)) return false;
+  }
+  for (let i = 1; i < samples.length; i++) {
+    if (!hasLineOfSight(samples[i - 1]!, samples[i]!, polygon, holes, obstacles, doorwayVoids)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Round sharp string-pull corners with clearance-limited circular fillets.
+ *
+ * Catmull-Rom display smoothing still passes through every waypoint, so a
+ * raw 90° kink stays a kink (and a thick stroke pinches into a V-notch).
+ * Filleting first makes both the 2D dashed route and the 3D floor tube read
+ * as a smooth walk around furniture / railings.
+ */
+export function filletLocalPathCorners(
+  points: Point2D[],
+  polygon: Point2D[],
+  holes?: Point2D[][],
+  obstacles?: Point2D[][],
+  doorwayVoids?: Point2D[][],
+): Point2D[] {
+  if (points.length <= 2) return points;
+  const out: Point2D[] = [points[0]!];
+  let cursor = points[0]!;
+  for (let i = 1; i < points.length - 1; i++) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    const c = points[i + 1]!;
+    const inx = b.x - a.x;
+    const iny = b.y - a.y;
+    const outx = c.x - b.x;
+    const outy = c.y - b.y;
+    const inLen = Math.hypot(inx, iny);
+    const outLen = Math.hypot(outx, outy);
+    if (inLen < 1e-6 || outLen < 1e-6) {
+      out.push(b);
+      cursor = b;
+      continue;
+    }
+    const uix = inx / inLen;
+    const uiy = iny / inLen;
+    const uox = outx / outLen;
+    const uoy = outy / outLen;
+    const dot = Math.max(-1, Math.min(1, uix * uox + uiy * uoy));
+    const delta = Math.acos(dot);
+    if (delta < LOCAL_FILLET_MIN_TURN_RAD || delta > Math.PI - 0.08) {
+      out.push(b);
+      cursor = b;
+      continue;
+    }
+    const half = delta / 2;
+    const tanHalf = Math.tan(half);
+    const cosHalf = Math.cos(half);
+    if (tanHalf < 1e-6 || cosHalf < 1e-6) {
+      out.push(b);
+      cursor = b;
+      continue;
+    }
+    const clear = cellClearance(b.x, b.y, polygon, holes, obstacles, doorwayVoids);
+    const inset = 1 / cosHalf - 1;
+    const rWall =
+      inset > 1e-6
+        ? Math.max(0, clear - LOCAL_FILLET_CLEAR_KEEP_M) / inset
+        : LOCAL_FILLET_MAX_R_M;
+    const incomingLeft = Math.hypot(b.x - cursor.x, b.y - cursor.y);
+    const maxL = Math.min(
+      incomingLeft,
+      outLen,
+      inLen * LOCAL_FILLET_EDGE_FRACTION,
+      outLen * LOCAL_FILLET_EDGE_FRACTION,
+    );
+    let R = Math.min(LOCAL_FILLET_MAX_R_M, rWall, maxL / tanHalf);
+    if (R < 0.12) {
+      out.push(b);
+      cursor = b;
+      continue;
+    }
+
+    const tryFillet = (radius: number): { t2: Point2D; samples: Point2D[] } | null => {
+      const L = radius * tanHalf;
+      const cross = uix * uoy - uiy * uox;
+      const nx = cross >= 0 ? -uiy : uiy;
+      const ny = cross >= 0 ? uix : -uix;
+      const t1 = { x: b.x - uix * L, y: b.y - uiy * L };
+      const t2 = { x: b.x + uox * L, y: b.y + uoy * L };
+      const cx = t1.x + nx * radius;
+      const cy = t1.y + ny * radius;
+      let a1 = Math.atan2(t1.y - cy, t1.x - cx);
+      const a2 = Math.atan2(t2.y - cy, t2.x - cx);
+      let sweep = a2 - a1;
+      if (cross >= 0) {
+        while (sweep <= 0) sweep += Math.PI * 2;
+        if (sweep > Math.PI + 1e-3) return null;
+      } else {
+        while (sweep >= 0) sweep -= Math.PI * 2;
+        if (sweep < -Math.PI - 1e-3) return null;
+      }
+      const steps = Math.max(3, Math.ceil((Math.abs(sweep) * radius) / 0.25));
+      const samples: Point2D[] = [t1];
+      for (let s = 1; s < steps; s++) {
+        const ang = a1 + (sweep * s) / steps;
+        samples.push({ x: cx + Math.cos(ang) * radius, y: cy + Math.sin(ang) * radius });
+      }
+      samples.push(t2);
+      if (!samplesFree(samples, polygon, holes, obstacles, doorwayVoids)) return null;
+      return { t2, samples };
+    };
+
+    let fillet = tryFillet(R);
+    if (!fillet && R * 0.55 >= 0.12) fillet = tryFillet(R * 0.55);
+    if (!fillet) {
+      out.push(b);
+      cursor = b;
+      continue;
+    }
+    // Drop t1 if it coincides with the last emitted point; keep the arc.
+    for (let s = 0; s < fillet.samples.length; s++) {
+      const p = fillet.samples[s]!;
+      const last = out[out.length - 1]!;
+      if (s === 0 && Math.hypot(p.x - last.x, p.y - last.y) < 1e-6) continue;
+      out.push(p);
+    }
+    cursor = fillet.t2;
+  }
+  out.push(points[points.length - 1]!);
+  return out;
 }
 
 function spaceByGid(doc: FootprintsDocument, gid: string): SpaceFootprint | undefined {

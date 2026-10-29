@@ -12,6 +12,7 @@ import {
   wallsOverlappingSpace,
   furnitureOverlappingSpace,
   doorwayVoidsInSpace,
+  walkableWallCutouts,
   MinHeap,
 } from "@/lib/geometric-path";
 import type { DoorPortal, FootprintsDocument, Point2D, SpaceFootprint } from "@/types/footprints";
@@ -22,7 +23,14 @@ export type NavmeshRegion = {
   globalId: string;
   name: string;
   polygon: Point2D[];
+  /** IFC space holes (courtyards / shafts). */
   holes: Point2D[][];
+  /**
+   * Overlapping IfcWall solids. Pin hits treat these as non-walkable; the plan
+   * wash erases them only inside the space clip (never draws wall outside the
+   * room — SVG evenodd would otherwise fill the exterior wall band).
+   */
+  wallCutouts: Point2D[][];
 };
 
 export type NavmeshPortal = {
@@ -253,6 +261,7 @@ export function buildStoreyNavmesh(
       name: space.name || space.global_id,
       polygon: space.polygon,
       holes: space.holes ?? [],
+      wallCutouts: walkableWallCutouts(footprints, space),
     });
   }
 
@@ -515,6 +524,81 @@ export function storeysAffectedByExclusionChange(
 }
 
 /**
+ * Storeys whose same-floor portals can change when the connectivity graph
+ * is replaced (live reheal). Vertical-only edits return an empty set — those
+ * hops are assembled at path time, not baked into the storey mesh.
+ */
+export function storeysAffectedByGraphChange(
+  footprints: FootprintsDocument,
+  prev: ConnectivityGraph,
+  next: ConnectivityGraph,
+): Set<string> {
+  if (prev === next) return new Set();
+  const dirty = new Set<string>();
+  const addEdge = (edge: GraphEdge, graph: ConnectivityGraph) => {
+    if (edge.kind === "vertical") return;
+    for (const s of storeysForExcludedNode(edge.source, footprints, graph)) dirty.add(s);
+    for (const s of storeysForExcludedNode(edge.target, footprints, graph)) dirty.add(s);
+  };
+  const prevById = new Map(prev.edges.map((e) => [e.id, e]));
+  const nextById = new Map(next.edges.map((e) => [e.id, e]));
+  for (const [id, edge] of nextById) {
+    const old = prevById.get(id);
+    if (!old || old.source !== edge.source || old.target !== edge.target || old.kind !== edge.kind) {
+      addEdge(edge, next);
+      if (old) addEdge(old, prev);
+    }
+  }
+  for (const [id, edge] of prevById) {
+    if (!nextById.has(id)) addEdge(edge, prev);
+  }
+  const prevNodes = new Set(prev.nodes.map((n) => n.id));
+  const nextNodes = new Set(next.nodes.map((n) => n.id));
+  for (const id of symmetricSetDiff(prevNodes, nextNodes)) {
+    for (const s of storeysForExcludedNode(id, footprints, next)) dirty.add(s);
+    for (const s of storeysForExcludedNode(id, footprints, prev)) dirty.add(s);
+  }
+  return dirty;
+}
+
+/**
+ * Which storeys to rebuild after exclusions and/or a live graph replace.
+ * New footprints still mean a full rebuild. Same footprints + a rehealed
+ * graph only dirties storeys whose nodes or same-floor links changed.
+ */
+export function dirtyStoreysForNavmeshUpdate(
+  footprints: FootprintsDocument,
+  graph: ConnectivityGraph,
+  prev: {
+    footprints: FootprintsDocument;
+    graph: ConnectivityGraph;
+    excludedNodes: ReadonlySet<string>;
+    excludedEdges: ReadonlySet<string>;
+  } | null,
+  nextExcludedNodes: ReadonlySet<string>,
+  nextExcludedEdges: ReadonlySet<string>,
+): Set<string> | "all" {
+  if (!prev) return "all";
+  if (prev.footprints !== footprints) return "all";
+  const fromExclusions = storeysAffectedByExclusionChange(
+    footprints,
+    graph,
+    prev.excludedNodes,
+    nextExcludedNodes,
+    prev.excludedEdges,
+    nextExcludedEdges,
+  );
+  if (fromExclusions === "all") return "all";
+  const dirty = new Set(fromExclusions);
+  if (prev.graph !== graph) {
+    for (const s of storeysAffectedByGraphChange(footprints, prev.graph, graph)) {
+      dirty.add(s);
+    }
+  }
+  return dirty;
+}
+
+/**
  * Rebuild only dirty storeys; reuse previous meshes for the rest. Vertical
  * stair/lift links are not stored on these meshes —
  * {@link findMultiStoreyNavmeshPath} reassembles them from the connectivity
@@ -593,7 +677,8 @@ export function regionAtPoint(
   point: Point2D,
 ): NavmeshRegion | null {
   for (const r of mesh.regions) {
-    if (pointInSpace(point.x, point.y, r.polygon, r.holes)) return r;
+    // Space − walls: wall footprint inside the room is not a pin hit.
+    if (pointInSpace(point.x, point.y, r.polygon, [...r.holes, ...r.wallCutouts])) return r;
   }
   return null;
 }
@@ -1411,12 +1496,13 @@ function regionOccupantWeight(region: NavmeshRegion): number {
 
 /** A point inside `region`'s polygon (respecting holes) to route from — region centroids land outside the polygon for concave/L-shaped rooms, so this falls back to a point nudged in from the first vertex, and gives up (null) only for pathological shapes. */
 function interiorPointForRegion(region: NavmeshRegion): Point2D | null {
+  const blocked = [...region.holes, ...region.wallCutouts];
   const centroid = polygonCentroid(region.polygon);
-  if (pointInSpace(centroid.x, centroid.y, region.polygon, region.holes)) return centroid;
+  if (pointInSpace(centroid.x, centroid.y, region.polygon, blocked)) return centroid;
   const v0 = region.polygon[0];
   if (!v0) return null;
   const nudged = { x: v0.x + 0.05 * (centroid.x - v0.x), y: v0.y + 0.05 * (centroid.y - v0.y) };
-  if (pointInSpace(nudged.x, nudged.y, region.polygon, region.holes)) return nudged;
+  if (pointInSpace(nudged.x, nudged.y, region.polygon, blocked)) return nudged;
   return null;
 }
 
@@ -1623,10 +1709,92 @@ export type VerticalConnector = {
 };
 
 /**
+ * Landing point for a stair/lift on a storey.
+ *
+ * Uses only the walk-path **endpoints** (bottom / top of that flight) — never
+ * an intermediate sample. On half-turn / spiral stairs a mid-path point often
+ * sits nearer a storey elevation than the real entry, which pulled routes and
+ * tubes into the turn. Pick whichever tip is closer in Z to this storey.
+ * Fall back to the healed space centroid when no walk path exists.
+ */
+export function verticalLandingPoint(
+  footprints: FootprintsDocument,
+  linkId: string,
+  storeyId: string,
+  fallback: Point2D,
+): Point2D {
+  if (!linkId.startsWith("stair:")) return fallback;
+  const gid = linkId.slice("stair:".length);
+  const stair = footprints.stairs?.find((s) => s.global_id === gid);
+  if (!stair) return fallback;
+
+  const walk = stair.walk_path;
+  if (walk && walk.length >= 2) {
+    const bottom = walk[0]!;
+    const top = walk[walk.length - 1]!;
+    const elev = footprints.storeys?.find((s) => s.global_id === storeyId)?.elevation;
+    if (elev == null || !Number.isFinite(elev)) {
+      return { x: bottom.x, y: bottom.y };
+    }
+    const tip =
+      Math.abs(bottom.z - elev) <= Math.abs(top.z - elev) ? bottom : top;
+    return { x: tip.x, y: tip.y };
+  }
+
+  // No walk path — prefer the stair footprint centre over the healed space
+  // centroid, so navmesh + tube aim at the shaft instead of the room middle.
+  if (!stair.incomplete && stair.polygon.length >= 3) {
+    return polygonCentroid(stair.polygon);
+  }
+  return fallback;
+}
+
+/** A walk-path tip this close (m) to a storey elevation may land on that storey. */
+const STAIR_TIP_STOREY_TOL_M = 0.75;
+
+function spaceArea(polygon: readonly Point2D[]): number {
+  let a = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const p = polygon[i]!;
+    const q = polygon[(i + 1) % polygon.length]!;
+    a += p.x * q.y - q.x * p.y;
+  }
+  return Math.abs(a) / 2;
+}
+
+/**
+ * Smallest usable space on `storeyId` containing `point`. Nested rooms own the
+ * grid cells, so a stair healed onto a gross-area parent space (one IfcSpace
+ * covering the whole floor) must land on the room it actually opens into.
+ */
+function smallestSpaceAt(
+  footprints: FootprintsDocument,
+  storeyId: string,
+  point: Point2D,
+): SpaceFootprint | null {
+  let best: SpaceFootprint | null = null;
+  let bestArea = Infinity;
+  for (const s of footprints.spaces) {
+    if (s.storey_global_id !== storeyId || s.incomplete || s.polygon.length < 3) continue;
+    if (!pointInSpace(point.x, point.y, s.polygon, s.holes ?? [])) continue;
+    const area = spaceArea(s.polygon);
+    if (area < bestArea) {
+      bestArea = area;
+      best = s;
+    }
+  }
+  return best;
+}
+
+/**
  * Groups "vertical" graph edges (stair/lift ↔ space, one per storey the
  * backend healed it onto — see graph_geometry.py's `heal_storeys` loop) by
  * stair/lift id, so the same physical stair/lift can bridge storeys in a
  * cross-floor portal graph.
+ *
+ * Each landing attaches to the smallest room containing the walk-path tip,
+ * and a stair tip that reaches a storey the graph never healed onto gets a
+ * landing there too (flights topping out between a mezzanine and a floor).
  */
 export function buildVerticalConnectors(
   graph: ConnectivityGraph,
@@ -1654,13 +1822,47 @@ export function buildVerticalConnectors(
 
     const list = out.get(linkId) ?? [];
     if (list.some((c) => c.storeyId === space.storey_global_id)) continue;
+    const centroid = polygonCentroid(space.polygon);
+    const point = verticalLandingPoint(footprints, linkId, space.storey_global_id, centroid);
+    const host = smallestSpaceAt(footprints, space.storey_global_id, point) ?? space;
     list.push({
       linkId,
       storeyId: space.storey_global_id,
-      spaceId,
-      point: polygonCentroid(space.polygon),
+      spaceId: `space:${host.global_id}`,
+      point,
     });
     out.set(linkId, list);
+  }
+
+  for (const [linkId, list] of out) {
+    if (!linkId.startsWith("stair:")) continue;
+    const gid = linkId.slice("stair:".length);
+    const walk = footprints.stairs?.find((s) => s.global_id === gid)?.walk_path;
+    if (!walk || walk.length < 2) continue;
+    for (const tip of [walk[0]!, walk[walk.length - 1]!]) {
+      const candidates = (footprints.storeys ?? [])
+        .filter(
+          (s) =>
+            Number.isFinite(s.elevation) &&
+            Math.abs((s.elevation as number) - tip.z) <= STAIR_TIP_STOREY_TOL_M,
+        )
+        .sort(
+          (a, b) =>
+            Math.abs((a.elevation as number) - tip.z) - Math.abs((b.elevation as number) - tip.z),
+        );
+      for (const storey of candidates) {
+        if (list.some((c) => c.storeyId === storey.global_id)) break;
+        const host = smallestSpaceAt(footprints, storey.global_id, tip);
+        if (!host) continue;
+        list.push({
+          linkId,
+          storeyId: storey.global_id,
+          spaceId: `space:${host.global_id}`,
+          point: { x: tip.x, y: tip.y },
+        });
+        break;
+      }
+    }
   }
   return out;
 }

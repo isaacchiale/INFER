@@ -1,9 +1,12 @@
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from app.config import get_settings
 from app.schemas.entities import EntitiesExtract, ModelMetadata
 from app.schemas.footprints import FootprintsDocument
 from app.schemas.graph import ConnectivityGraph, GraphLiveRequest, GraphVariant
+from app.services import build_jobs
 from app.services import extract as extract_service
 from app.services import footprints as footprints_service
 from app.services import graph as graph_service
@@ -11,6 +14,11 @@ from app.services import graph_geometry
 from app.services import graph_topologic
 from app.services import indoorgml as indoorgml_service
 from app.services import storage
+
+
+class BuildJobStatus(BaseModel):
+    status: str  # running | done | error | idle
+    error: str | None = None
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -26,12 +34,27 @@ def _is_indoorgml(settings, model_id: str) -> bool:
 
 
 @router.post("", response_model=ModelMetadata, status_code=201)
-async def upload_model(file: UploadFile = File(...)) -> ModelMetadata:
+async def upload_model(
+    file: UploadFile = File(...),
+    force: bool = Query(
+        False,
+        description=(
+            "Always create a new model_id. Default reuses a prior upload of the "
+            "same file bytes when footprints + geometry graph already exist."
+        ),
+    ),
+) -> ModelMetadata:
     settings = get_settings()
     try:
-        return await storage.save_upload(settings, file)
+        return await storage.save_upload(settings, file, force=force)
     except storage.InvalidIfcUploadError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("", response_model=list[ModelMetadata])
+def list_models() -> list[ModelMetadata]:
+    """Library dropdown: complete derived sets only, deduped by file identity."""
+    return storage.list_complete_models(get_settings())
 
 
 @router.get("/{model_id}", response_model=ModelMetadata)
@@ -43,13 +66,103 @@ def get_model(model_id: str) -> ModelMetadata:
         raise HTTPException(status_code=404, detail="Model not found") from exc
 
 
-@router.post("/{model_id}/extract", response_model=EntitiesExtract)
-def extract_model(model_id: str) -> EntitiesExtract:
+@router.delete("/{model_id}")
+def delete_model(model_id: str) -> dict[str, list[str]]:
+    """Delete this model (and duplicate uploads of the same file)."""
+    settings = get_settings()
+    try:
+        removed = storage.delete_model(settings, model_id, purge_duplicates=True)
+    except storage.ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Model not found") from exc
+    return {"removed": removed}
+
+
+@router.get("/{model_id}/source")
+def get_model_source(model_id: str) -> FileResponse:
+    """Raw IFC / IndoorGML bytes for reloading the 3D viewer from cache."""
     settings = get_settings()
     try:
         meta = storage.read_meta(settings, model_id)
     except storage.ModelNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Model not found") from exc
+    path = storage.source_path(settings, model_id, meta.source_format)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Source file missing")
+    return FileResponse(
+        path,
+        filename=meta.original_filename,
+        media_type="application/octet-stream",
+    )
+
+
+@router.post("/{model_id}/rebuild")
+def rebuild_model(
+    model_id: str,
+    background: bool = Query(
+        True,
+        description=(
+            "Re-extract entities, footprints, and the geometry graph from the "
+            "cached source file. Background returns 202; poll "
+            "GET /rebuild/build-status."
+        ),
+    ),
+):
+    """Re-run the ingest pipeline without re-uploading the IFC."""
+    settings = get_settings()
+    try:
+        meta = storage.read_meta(settings, model_id)
+    except storage.ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Model not found") from exc
+    path = storage.source_path(settings, model_id, meta.source_format)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Source file missing")
+
+    if background:
+        build_jobs.start_rebuild(model_id, settings)
+        return JSONResponse(
+            status_code=202,
+            content={"status": "building", "model_id": model_id},
+        )
+
+    try:
+        build_jobs.rebuild_derived(model_id, settings)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Rebuild failed: {exc}") from exc
+    return {"status": "done", "model_id": model_id}
+
+
+@router.get("/{model_id}/rebuild/build-status", response_model=BuildJobStatus)
+def rebuild_build_status(model_id: str) -> BuildJobStatus:
+    settings = get_settings()
+    try:
+        storage.read_meta(settings, model_id)
+    except storage.ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Model not found") from exc
+    job = build_jobs.get_job("rebuild", model_id)
+    if job is None:
+        return BuildJobStatus(status="idle")
+    return BuildJobStatus(status=job.status, error=job.error)
+
+
+@router.post("/{model_id}/extract", response_model=EntitiesExtract)
+def extract_model(
+    model_id: str,
+    force: bool = Query(
+        False,
+        description="Re-run extraction even when entities.json already exists.",
+    ),
+) -> EntitiesExtract:
+    settings = get_settings()
+    try:
+        meta = storage.read_meta(settings, model_id)
+    except storage.ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Model not found") from exc
+
+    if not force:
+        try:
+            return storage.read_entities(settings, model_id)
+        except storage.ModelNotFoundError:
+            pass
 
     path = storage.source_path(settings, model_id, meta.source_format)
     try:
@@ -107,16 +220,47 @@ def _ensure_footprints(settings, model_id: str) -> FootprintsDocument:
         return doc
 
 
-@router.post("/{model_id}/graph", response_model=ConnectivityGraph)
+@router.post("/{model_id}/graph", response_model=None)
 def build_graph(
     model_id: str,
     variant: GraphVariant = Query("ifc"),
-) -> ConnectivityGraph:
+    force: bool = Query(
+        False,
+        description="Rebuild even when a derived graph file already exists.",
+    ),
+    background: bool = Query(
+        False,
+        description=(
+            "Start the build on a worker thread and return 202 immediately. "
+            "Poll GET /graph until 200 (or GET /graph/build-status on error). "
+            "Avoids browser Failed to fetch on multi-minute silent POSTs."
+        ),
+    ),
+):
     settings = get_settings()
     try:
         meta = storage.read_meta(settings, model_id)
     except storage.ModelNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Model not found") from exc
+
+    if not force:
+        try:
+            return storage.read_graph(settings, model_id, variant)
+        except storage.ModelNotFoundError:
+            pass
+
+    if background:
+        # Always kick (or join) the worker. Prior errors must be retryable;
+        # clients discover failure via GET /graph/build-status while polling.
+        build_jobs.start_graph_build(model_id, variant, settings)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "building",
+                "model_id": model_id,
+                "variant": variant,
+            },
+        )
 
     path = storage.source_path(settings, model_id, meta.source_format)
     try:
@@ -160,6 +304,29 @@ def build_graph(
         raise HTTPException(
             status_code=500, detail=f"Graph build failed ({variant}): {exc}"
         ) from exc
+
+
+@router.get("/{model_id}/graph/build-status", response_model=BuildJobStatus)
+def graph_build_status(
+    model_id: str,
+    variant: GraphVariant = Query("geometry"),
+) -> BuildJobStatus:
+    settings = get_settings()
+    try:
+        storage.read_meta(settings, model_id)
+    except storage.ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Model not found") from exc
+    job = build_jobs.get_job("graph", model_id, variant)
+    if job is not None and job.status == "running":
+        return BuildJobStatus(status="running")
+    try:
+        storage.read_graph(settings, model_id, variant)
+        return BuildJobStatus(status="done")
+    except storage.ModelNotFoundError:
+        pass
+    if job is None:
+        return BuildJobStatus(status="idle")
+    return BuildJobStatus(status=job.status, error=job.error)
 
 
 @router.get("/{model_id}/graph", response_model=ConnectivityGraph)
@@ -235,13 +402,41 @@ def live_geometry_graph(
         ) from exc
 
 
-@router.post("/{model_id}/footprints", response_model=FootprintsDocument)
-def build_footprints(model_id: str) -> FootprintsDocument:
+@router.post("/{model_id}/footprints", response_model=None)
+def build_footprints(
+    model_id: str,
+    force: bool = Query(
+        False,
+        description="Rebuild even when footprints.json already exists.",
+    ),
+    background: bool = Query(
+        False,
+        description=(
+            "Start the build on a worker thread and return 202 immediately. "
+            "Poll GET /footprints until 200 (or GET /footprints/build-status)."
+        ),
+    ),
+):
     settings = get_settings()
     try:
         meta = storage.read_meta(settings, model_id)
     except storage.ModelNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Model not found") from exc
+
+    if not force:
+        try:
+            return storage.read_footprints(settings, model_id)
+        except storage.ModelNotFoundError:
+            pass
+
+    if background:
+        # Always kick (or join) the worker. Prior errors must be retryable;
+        # clients discover failure via GET /footprints/build-status while polling.
+        build_jobs.start_footprints_build(model_id, settings)
+        return JSONResponse(
+            status_code=202,
+            content={"status": "building", "model_id": model_id},
+        )
 
     path = storage.source_path(settings, model_id, meta.source_format)
     try:
@@ -255,6 +450,26 @@ def build_footprints(model_id: str) -> FootprintsDocument:
         raise HTTPException(
             status_code=500, detail=f"Footprints build failed: {exc}"
         ) from exc
+
+
+@router.get("/{model_id}/footprints/build-status", response_model=BuildJobStatus)
+def footprints_build_status(model_id: str) -> BuildJobStatus:
+    settings = get_settings()
+    try:
+        storage.read_meta(settings, model_id)
+    except storage.ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Model not found") from exc
+    job = build_jobs.get_job("footprints", model_id)
+    if job is not None and job.status == "running":
+        return BuildJobStatus(status="running")
+    try:
+        storage.read_footprints(settings, model_id)
+        return BuildJobStatus(status="done")
+    except storage.ModelNotFoundError:
+        pass
+    if job is None:
+        return BuildJobStatus(status="idle")
+    return BuildJobStatus(status=job.status, error=job.error)
 
 
 @router.get("/{model_id}/footprints", response_model=FootprintsDocument)

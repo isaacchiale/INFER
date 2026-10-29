@@ -3,9 +3,9 @@ import { Box, Check, ChevronDown, FolderOpen, Move3d, Network, PersonStanding } 
 import { cn } from "@/lib/utils";
 import { GLASS } from "@/lib/floating-panel";
 import { Button } from "@/components/ui/button";
-import { buildStoreyNavmesh, buildStoreyNavmeshesIncremental, storeysAffectedByExclusionChange, type StoreyNavmesh } from "@/lib/navmesh";
+import { buildStoreyNavmesh, buildStoreyNavmeshesIncremental, dirtyStoreysForNavmeshUpdate, type StoreyNavmesh } from "@/lib/navmesh";
 import {
-  buildPlanRouteTubePolylines,
+  buildNavmeshRouteTubePolylines,
   buildRouteTubePolylines,
   resolveRouteTubeLiftOptions,
 } from "@/lib/route-tube";
@@ -16,6 +16,8 @@ import {
 import {
   ifcPlanToThree,
   liftPlanPolylineToThree,
+  STOREY_ISOLATE_HEIGHT_RATIO,
+  typicalStoreyGapM,
   type Mat4Elements,
   type ThreeAabb,
 } from "@/lib/viewer-camera-pose";
@@ -40,42 +42,28 @@ import {
 /** Navmesh slabs sit just above each storey elevation. */
 const NAVMESH_HEIGHT_OFFSET_M = 0.05;
 
-type TubeLiftArgs = Parameters<typeof buildPlanRouteTubePolylines>[0];
-
 /**
- * Lifts a click-to-click navmesh route into the blue tube. A cross-storey
- * route (`segments`) gets one tube per storey it crosses — the same
- * "separate per-storey tubes, no ramp" convention buildRouteTubePolylines
- * already uses for the backend-computed multi-floor route, since there's no
- * real stair/ramp geometry to trace between floors. A same-storey route
- * falls back to a single lift.
+ * Lifts a click-to-click navmesh route into the blue tube. Cross-storey routes
+ * get one tube per floor plus a visual-only stair/lift splice so the tube
+ * looks continuous (Plan A — route data stays per-floor).
  */
 function buildNavmeshRouteTube(
   route: NavmeshRoute | null | undefined,
-  footprints: TubeLiftArgs["footprints"],
+  footprints: FootprintsDocument | null,
   modelBounds: ThreeAabb | null,
   coordInverse: Mat4Elements | null,
-): ReturnType<typeof buildPlanRouteTubePolylines> {
+  graph: ConnectivityGraph | null,
+): ReturnType<typeof buildNavmeshRouteTubePolylines> {
   if (!route) return null;
-  if (route.segments?.length) {
-    const polylines = route.segments.flatMap(
-      (seg) =>
-        buildPlanRouteTubePolylines({
-          points: seg.points,
-          storeyId: seg.storeyId,
-          footprints,
-          modelBounds,
-          coordInverse,
-        }) ?? [],
-    );
-    return polylines.length ? polylines : null;
-  }
-  return buildPlanRouteTubePolylines({
+  return buildNavmeshRouteTubePolylines({
+    segments: route.segments,
     points: route.points,
     storeyId: route.storeyId,
+    graphNodeIds: route.graphNodeIds,
     footprints,
     modelBounds,
     coordInverse,
+    graph,
   });
 }
 
@@ -247,13 +235,9 @@ function InferModelViewportImpl({
     }
 
     const elev = ranked[idx]!.elevation;
-    const nextElev =
-      idx + 1 < ranked.length ? ranked[idx + 1]!.elevation : elev + 3.5;
-    const storeyHeight = Math.max(nextElev - elev, 1.5);
-    // Keep the floor; cut well below the next storey so the ceiling / upper
-    // slab is gone when looking down (open-top floor plate).
     const minElevM = elev - 0.25;
-    const maxElevM = elev + storeyHeight * 0.78;
+    const nextElev =
+      idx + 1 < ranked.length ? ranked[idx + 1]!.elevation : null;
 
     const spaceIds = footprintsDocument.spaces
       .filter((s) => !s.incomplete && s.storey_global_id)
@@ -296,7 +280,27 @@ function InferModelViewportImpl({
     const midX = (minX + maxX) / 2;
     const midY = (minY + maxY) / 2;
     const lo = ifcPlanToThree(midX, midY, minElevM, liftOpts);
-    const hi = ifcPlanToThree(midX, midY, maxElevM, liftOpts);
+    // Keep the floor; cut at 85% of this storey's height so the next slab
+    // is gone. The last storey has no next mark — use the same height as
+    // the floor below (or the building's typical gap), not the roof.
+    const storeyHeight =
+      nextElev != null
+        ? Math.max(nextElev - elev, 1.5)
+        : Math.max(
+            idx > 0 ? elev - ranked[idx - 1]!.elevation : 0,
+            typicalStoreyGapM(
+              storeyElevationsM.length
+                ? storeyElevationsM
+                : ranked.map((s) => s.elevation),
+            ),
+            1.5,
+          );
+    const hi = ifcPlanToThree(
+      midX,
+      midY,
+      elev + storeyHeight * STOREY_ISOLATE_HEIGHT_RATIO,
+      liftOpts,
+    );
     const filter: StoreyFilter = {
       kind: "band",
       minY: Math.min(lo.y, hi.y),
@@ -403,6 +407,7 @@ function InferModelViewportImpl({
           input.footprintsDocument,
           rt.getModelBounds(),
           rt.getCoordinationInverse() ?? input.viewerCoordInverse,
+          input.connectivityGraph,
         );
         const polylines =
           navTube ??
@@ -437,7 +442,13 @@ function InferModelViewportImpl({
     const bounds = runtime.getModelBounds() ?? viewerModelBounds;
     const coordInverse =
       runtime.getCoordinationInverse() ?? viewerCoordInverse;
-    const navTube = buildNavmeshRouteTube(navmeshRoute, footprintsDocument, bounds, coordInverse);
+    const navTube = buildNavmeshRouteTube(
+      navmeshRoute,
+      footprintsDocument,
+      bounds,
+      coordInverse,
+      connectivityGraph,
+    );
     const polylines =
       navTube ??
       buildRouteTubePolylines({
@@ -484,20 +495,13 @@ function InferModelViewportImpl({
       viewerStoreyId === "all"
         ? (() => {
             const prev = navmeshCacheRef.current;
-            const baseChanged =
-              !prev ||
-              prev.footprints !== footprintsDocument ||
-              prev.graph !== connectivityGraph;
-            const dirty: ReadonlySet<string> | "all" = baseChanged
-              ? "all"
-              : storeysAffectedByExclusionChange(
-                  footprintsDocument,
-                  connectivityGraph,
-                  prev.excludedNodes,
-                  excludedNodeIds,
-                  prev.excludedEdges,
-                  excludedEdgeIds,
-                );
+            const dirty: ReadonlySet<string> | "all" = dirtyStoreysForNavmeshUpdate(
+              footprintsDocument,
+              connectivityGraph,
+              prev,
+              excludedNodeIds,
+              excludedEdgeIds,
+            );
             const next = buildStoreyNavmeshesIncremental(
               prev?.meshes ?? null,
               footprintsDocument,

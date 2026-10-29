@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import tempfile
@@ -88,11 +89,137 @@ def read_meta(settings: Settings, model_id: str) -> ModelMetadata:
     return ModelMetadata.model_validate_json(path.read_text(encoding="utf-8"))
 
 
-async def _stream_upload(settings: Settings, upload: UploadFile, destination: Path) -> int:
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _derived_ready(settings: Settings, model_id: str) -> bool:
+    """True when ingest's expensive artifacts are already on disk."""
+    # Existence-only — avoid parsing multi‑MB JSON just to list the library.
+    return (
+        entities_path(settings, model_id).is_file()
+        and footprints_path(settings, model_id).is_file()
+        and graph_path(settings, model_id, "ifc").is_file()
+        and graph_path(settings, model_id, "geometry").is_file()
+    )
+
+
+def _library_identity(meta: ModelMetadata) -> str:
+    """Dedupe key for the model library dropdown.
+
+    Prefer content hash when known; otherwise filename+size (cheap, no
+    re-hash of 180 MB IFCs across hundreds of duplicate upload folders).
+    """
+    if meta.content_sha256:
+        return f"sha:{meta.content_sha256}"
+    return f"name:{meta.original_filename.lower()}|{meta.size_bytes}"
+
+
+def list_complete_models(settings: Settings) -> list[ModelMetadata]:
+    """Complete derived sets only, one entry per unique file content/name+size."""
+    root = _models_root(settings)
+    if not root.is_dir():
+        return []
+    best: dict[str, ModelMetadata] = {}
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        try:
+            meta = read_meta(settings, child.name)
+        except ModelNotFoundError:
+            continue
+        if not _derived_ready(settings, meta.model_id):
+            continue
+        if not source_path(settings, meta.model_id, meta.source_format).is_file():
+            continue
+        key = _library_identity(meta)
+        prev = best.get(key)
+        if prev is None or meta.created_at >= prev.created_at:
+            best[key] = meta
+    return sorted(best.values(), key=lambda m: m.created_at, reverse=True)
+
+
+def delete_model(
+    settings: Settings, model_id: str, *, purge_duplicates: bool = True
+) -> list[str]:
+    """Remove model + derived. Optionally purge other uploads of the same file."""
+    meta = read_meta(settings, model_id)
+    targets = {model_id}
+    if purge_duplicates:
+        key = _library_identity(meta)
+        root = _models_root(settings)
+        if root.is_dir():
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                try:
+                    other = read_meta(settings, child.name)
+                except ModelNotFoundError:
+                    continue
+                if _library_identity(other) == key:
+                    targets.add(other.model_id)
+
+    removed: list[str] = []
+    for mid in targets:
+        shutil.rmtree(model_dir(settings, mid), ignore_errors=True)
+        shutil.rmtree(_derived_root(settings) / mid, ignore_errors=True)
+        removed.append(mid)
+    return removed
+
+
+def find_reusable_model(
+    settings: Settings, content_sha256: str, size_bytes: int
+) -> ModelMetadata | None:
+    """Return the newest prior upload of these exact bytes with full derived set."""
+    root = _models_root(settings)
+    if not root.is_dir():
+        return None
+    matches: list[ModelMetadata] = []
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        try:
+            meta = read_meta(settings, child.name)
+        except ModelNotFoundError:
+            continue
+        if meta.size_bytes != size_bytes:
+            continue
+        digest = meta.content_sha256
+        if digest is None:
+            try:
+                src = source_path(settings, meta.model_id, meta.source_format)
+                if not src.is_file():
+                    continue
+                digest = _sha256_file(src)
+                meta = meta.model_copy(update={"content_sha256": digest})
+                _write_meta(meta_path(settings, meta.model_id), meta)
+            except OSError:
+                continue
+        if digest != content_sha256:
+            continue
+        if not _derived_ready(settings, meta.model_id):
+            continue
+        matches.append(meta)
+    if not matches:
+        return None
+    return max(matches, key=lambda m: m.created_at)
+
+
+async def _stream_upload(
+    settings: Settings, upload: UploadFile, destination: Path
+) -> tuple[int, str]:
     """Stream to disk in chunks (never buffers the whole file in memory),
     aborting once the configured size cap is exceeded rather than after
-    writing an unbounded amount to disk."""
+    writing an unbounded amount to disk. Returns (size, sha256 hex)."""
     size = 0
+    digest = hashlib.sha256()
     with destination.open("wb") as out:
         while True:
             chunk = await upload.read(1024 * 1024)
@@ -103,11 +230,14 @@ async def _stream_upload(settings: Settings, upload: UploadFile, destination: Pa
                 raise InvalidIfcUploadError(
                     f"File exceeds the {settings.max_upload_mb} MB upload limit."
                 )
+            digest.update(chunk)
             out.write(chunk)
-    return size
+    return size, digest.hexdigest()
 
 
-async def _save_ifczip_upload(settings: Settings, upload: UploadFile, destination: Path) -> int:
+async def _save_ifczip_upload(
+    settings: Settings, upload: UploadFile, destination: Path
+) -> tuple[int, str]:
     """Unzip at upload time so every downstream consumer (extract/footprints/
     graph builders) can keep calling ifcopenshell.open() on the fixed
     `model.ifc` path and get real STEP text — mirrors what
@@ -135,10 +265,13 @@ async def _save_ifczip_upload(settings: Settings, upload: UploadFile, destinatio
             raise InvalidIfcUploadError("Uploaded .ifczip is not a valid zip archive.") from exc
     finally:
         tmp_path.unlink(missing_ok=True)
-    return destination.stat().st_size
+    size = destination.stat().st_size
+    return size, _sha256_file(destination)
 
 
-async def save_upload(settings: Settings, upload: UploadFile) -> ModelMetadata:
+async def save_upload(
+    settings: Settings, upload: UploadFile, *, force: bool = False
+) -> ModelMetadata:
     filename = upload.filename or "upload.ifc"
     suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -154,15 +287,21 @@ async def save_upload(settings: Settings, upload: UploadFile) -> ModelMetadata:
     try:
         destination = source_path(settings, model_id, source_format)
         if suffix == ".ifczip":
-            size = await _save_ifczip_upload(settings, upload, destination)
+            size, content_sha256 = await _save_ifczip_upload(settings, upload, destination)
         else:
-            size = await _stream_upload(settings, upload, destination)
+            size, content_sha256 = await _stream_upload(settings, upload, destination)
     except Exception:
         # Don't leave a half-written model directory behind on any failure
         # (size cap, bad zip, missing inner IFC) — the model_id was never
         # handed back to the caller, so nothing else could be pointing at it.
         shutil.rmtree(directory, ignore_errors=True)
         raise
+
+    if not force:
+        prior = find_reusable_model(settings, content_sha256, size)
+        if prior is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+            return prior
 
     meta = ModelMetadata(
         model_id=model_id,
@@ -171,6 +310,7 @@ async def save_upload(settings: Settings, upload: UploadFile) -> ModelMetadata:
         created_at=datetime.now(timezone.utc),
         extract_status="none",
         source_format=source_format,
+        content_sha256=content_sha256,
     )
     _write_meta(meta_path(settings, model_id), meta)
     return meta

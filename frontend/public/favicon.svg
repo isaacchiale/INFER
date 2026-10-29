@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="INFER">
+  <rect width="32" height="32" fill="#1b1e21"/>
+  <text
+    x="16"
+    y="17"
+    text-anchor="middle"
+    dominant-baseline="middle"
+    fill="#ffffff"
+    font-family="Barlow, Arial Narrow, Arial Black, Arial, Helvetica, sans-serif"
+    font-size="8.5"
+    font-weight="700"
+    letter-spacing="0.12em"
+  >INFER</text>
+</svg>

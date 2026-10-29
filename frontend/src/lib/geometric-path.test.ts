@@ -4,6 +4,7 @@ import {
   buildGeometricPath,
   continuousPolylineForStorey,
   doorwayVoidsInSpace,
+  filletLocalPathCorners,
   furnitureOverlappingSpace,
   localPathInPolygon,
   pathSegmentsForStorey,
@@ -11,8 +12,9 @@ import {
   pointInSpace,
   polygonCentroid,
   wallsOverlappingSpace,
+  walkableWallCutouts,
 } from "./geometric-path.ts";
-import type { FootprintsDocument } from "../types/footprints.ts";
+import type { FootprintsDocument, SpaceFootprint } from "../types/footprints.ts";
 
 const footprints: FootprintsDocument = {
   schema_version: "1.0",
@@ -253,6 +255,58 @@ describe("geometric-path", () => {
     assert.equal(obs[0]![0]!.x, 15);
   });
 
+  it("walkableWallCutouts keeps only walls that overlap the space", () => {
+    const space: SpaceFootprint = {
+      global_id: "A",
+      name: "Room A",
+      storey_global_id: "S1",
+      polygon: [
+        { x: 0, y: 0 },
+        { x: 10, y: 0 },
+        { x: 10, y: 10 },
+        { x: 0, y: 10 },
+      ],
+      incomplete: false,
+      method: "ifc_mesh_xy_outline",
+    };
+    const wall = [
+      { x: 1, y: 0 },
+      { x: 2, y: 0 },
+      { x: 2, y: 10 },
+      { x: 1, y: 10 },
+    ];
+    const fp: FootprintsDocument = {
+      ...footprints,
+      spaces: [space],
+      walls: [
+        {
+          global_id: "W1",
+          name: "W",
+          storey_global_id: "S1",
+          polygon: wall,
+          incomplete: false,
+          method: "ifc_placement_bbox",
+        },
+        {
+          global_id: "W-far",
+          name: "Far",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 100, y: 0 },
+            { x: 101, y: 0 },
+            { x: 101, y: 1 },
+            { x: 100, y: 1 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+        },
+      ],
+    };
+    const cutouts = walkableWallCutouts(fp, space);
+    assert.equal(cutouts.length, 1);
+    assert.deepEqual(cutouts[0], wall);
+  });
+
   it("furnitureOverlappingSpace picks same-storey furniture that intersects the room", () => {
     const space = footprints.spaces[1]!; // corridor B
     const fp: FootprintsDocument = {
@@ -354,6 +408,27 @@ describe("geometric-path", () => {
     assert.ok(
       mid.y > 1.2,
       `expected centre bias from 1/clearance, mid.y=${mid.y}`,
+    );
+  });
+
+  it("fillets a sharp corner so the display path is not a raw 90° kink", () => {
+    const room = [
+      { x: 0, y: 0 },
+      { x: 12, y: 0 },
+      { x: 12, y: 12 },
+      { x: 0, y: 12 },
+    ];
+    const sharp = [
+      { x: 1, y: 2 },
+      { x: 8, y: 2 },
+      { x: 8, y: 10 },
+    ];
+    const filleted = filletLocalPathCorners(sharp, room);
+    assert.ok(filleted.length > sharp.length, "expected arc samples at the bend");
+    // The exact corner tip should be replaced by an arc — no sample sits on (8,2).
+    assert.ok(
+      !filleted.some((p) => Math.hypot(p.x - 8, p.y - 2) < 0.05),
+      "fillet should cut the corner tip",
     );
   });
 

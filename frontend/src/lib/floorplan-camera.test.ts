@@ -2,15 +2,30 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   cameraTransform,
+  inPlanFrame,
   normalizeRotation,
   panDeltaForRotationAt,
   panDeltaForZoomAt,
+  planFrameFromCore,
   smoothPolylinePathD,
   type Camera,
   type PlanView,
 } from "./floorplan-camera.ts";
 import { localPathInPolygon, pointInPolygon } from "./geometric-path.ts";
 import type { Point2D } from "../types/footprints.ts";
+
+describe("planFrameFromCore", () => {
+  it("keeps the floor plate and drops a millimetre-scaled placement", () => {
+    const frame = planFrameFromCore([
+      { x: 26217, y: 29749 },
+      { x: 26287, y: 29797 },
+    ]);
+    assert.ok(frame);
+    assert.equal(inPlanFrame({ x: 26250, y: 29770 }, frame), true);
+    assert.equal(inPlanFrame({ x: 26255387, y: 29788572 }, frame), false);
+    assert.ok(frame.maxX - frame.minX < 5000);
+  });
+});
 
 describe("smoothPolylinePathD", () => {
   it("returns empty for fewer than 2 points", () => {

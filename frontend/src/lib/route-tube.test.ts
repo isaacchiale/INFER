@@ -15,7 +15,7 @@ import {
   walkPathSamplesForHop,
 } from "./route-tube.ts";
 import type { FootprintsDocument } from "../types/footprints.ts";
-import type { RouteResult } from "../types/graph.ts";
+import type { ConnectivityGraph, RouteResult } from "../types/graph.ts";
 
 const footprints: FootprintsDocument = {
   schema_version: "1.0",
@@ -653,6 +653,146 @@ describe("route-tube", () => {
     assert.ok(top.x < 3.6, `left the stair at the top, x=${top.x}`);
   });
 
+  it("extends the top past the last tread by the same amount as the bottom", () => {
+    // Low end is a vertical column, so the tip lands in front of the first
+    // tread. The high end already sits on the last tread at the storey.
+    const walk = [
+      { x: 0, y: 0, z: 0 },
+      { x: 0, y: 0, z: 0.2 },
+      { x: 0, y: 0, z: 0.4 },
+      { x: 0.3, y: 0, z: 0.7 },
+      { x: 0.6, y: 0, z: 1.0 },
+      { x: 1.2, y: 0, z: 1.6 },
+      { x: 1.8, y: 0, z: 2.2 },
+      { x: 2.4, y: 0, z: 2.8 },
+      { x: 2.8, y: 0, z: 3.0 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0, y: 0 },
+      to: { x: 2.8, y: 0 },
+      elevFrom: 0,
+      elevTo: 3,
+      walkPath: walk,
+      stairPolygon: [
+        { x: -2, y: -1 },
+        { x: 6, y: -1 },
+        { x: 6, y: 1 },
+        { x: -2, y: 1 },
+      ],
+    });
+    const low = hop[0]!;
+    const top = hop[hop.length - 1]!;
+    const bottomOverhang = 0.3 - low.x;
+    const topOverhang = top.x - 2.8;
+    assert.ok(bottomOverhang > 0.2, `bottom should clear the first tread, overhang=${bottomOverhang}`);
+    assert.ok(Math.abs(top.z - 3) < 0.02, `top should stay flat, z=${top.z}`);
+    assert.ok(
+      Math.abs(topOverhang - bottomOverhang) < 0.05,
+      `overhangs differ, bottom=${bottomOverhang} top=${topOverhang}`,
+    );
+
+    const down = walkPathSamplesForHop({
+      from: { x: 2.8, y: 0 },
+      to: { x: 0, y: 0 },
+      elevFrom: 3,
+      elevTo: 0,
+      walkPath: walk,
+      stairPolygon: [
+        { x: -2, y: -1 },
+        { x: 6, y: -1 },
+        { x: 6, y: 1 },
+        { x: -2, y: 1 },
+      ],
+    });
+    const downTop = down[0]!;
+    const downLow = down[down.length - 1]!;
+    assert.ok(Math.abs(downTop.z - 3) < 0.02, `descending top z=${downTop.z}`);
+    assert.ok(
+      Math.abs(downTop.x - 2.8 - (0.3 - downLow.x)) < 0.05,
+      `descending overhangs differ, top x=${downTop.x} low x=${downLow.x}`,
+    );
+  });
+
+  it("overshoots only the arrival at the next storey, not a landing between flights", () => {
+    const walk = [];
+    for (let i = 0; i <= 17; i++) {
+      const y = -0.4 + i * 0.2;
+      walk.push({ x: 1, y, z: ((y + 0.4) * 1.5) / 3.4 });
+    }
+    for (let i = 1; i <= 6; i++) {
+      walk.push({ x: 1 + i * 0.3, y: 3, z: 1.5 });
+    }
+    for (let i = 1; i <= 15; i++) {
+      walk.push({ x: 2.8, y: 3 - i * 0.2, z: 1.5 + (i / 15) * 1.5 });
+    }
+    const hop = walkPathSamplesForHop({
+      from: { x: 1, y: -0.4 },
+      to: { x: 2.8, y: 0 },
+      elevFrom: 0,
+      elevTo: 3,
+      walkPath: walk,
+      stairPolygon: [
+        { x: 0, y: 0 },
+        { x: 4, y: 0 },
+        { x: 4, y: 4 },
+        { x: 0, y: 4 },
+      ],
+    });
+    const mid = hop.filter((p) => p.x < 2.2 && p.y > 3.05);
+    assert.equal(mid.length, 0, "a landing between levels was extended past its tread");
+    const top = hop[hop.length - 1]!;
+    assert.ok(Math.abs(top.z - 3) < 0.05, `arrival should stay at the storey, z=${top.z}`);
+    assert.ok(top.y < -0.2, `arrival should clear the last tread, y=${top.y}`);
+  });
+
+  it("clears the far side of the stair by as much as the bottom clears the near side", () => {
+    const walk = [];
+    for (let i = 0; i <= 20; i++) {
+      walk.push({ x: -0.4 + i * 0.2, y: 1, z: i * 0.15 });
+    }
+    const hop = walkPathSamplesForHop({
+      from: { x: -0.4, y: 1 },
+      to: { x: 3.6, y: 1 },
+      elevFrom: 0,
+      elevTo: 3,
+      walkPath: walk,
+      stairPolygon: [
+        { x: 0, y: 0 },
+        { x: 4, y: 0 },
+        { x: 4, y: 2 },
+        { x: 0, y: 2 },
+      ],
+    });
+    const top = hop[hop.length - 1]!;
+    assert.ok(Math.abs(top.z - 3) < 0.05, `arrival z=${top.z}`);
+    assert.ok(Math.abs(top.x - 4.4) < 0.08, `top should clear the far side, x=${top.x}`);
+  });
+
+  it("overshoots an upper storey even when that slice starts inside the stair", () => {
+    const walk = [];
+    for (let i = 0; i <= 30; i++) {
+      walk.push({ x: -0.4 + i * 0.14, y: 1, z: i * 0.2 });
+    }
+    const hop = walkPathSamplesForHop({
+      from: { x: 1.7, y: 1 },
+      to: { x: 3.8, y: 1 },
+      elevFrom: 3,
+      elevTo: 6,
+      walkPath: walk,
+      stairPolygon: [
+        { x: 0, y: 0 },
+        { x: 4, y: 0 },
+        { x: 4, y: 2 },
+        { x: 0, y: 2 },
+      ],
+    });
+    const top = hop[hop.length - 1]!;
+    assert.ok(Math.abs(top.z - 6) < 0.05, `arrival z=${top.z}`);
+    assert.ok(top.x > 4.2, `upper floor should clear the far side, x=${top.x}`);
+    const mid = hop.filter((p) => p.z < 5.5 && p.x > 4.05);
+    assert.equal(mid.length, 0, "a point below the arrival was pushed past the stair");
+  });
+
   it("lands the Duplex walking line on the first tread", () => {
     // Stored IfcWalkingLine for Duplex stair :151086. Z already spans the
     // flight, but the plan line is short, so the ends are vertical columns.
@@ -1121,6 +1261,146 @@ describe("route-tube", () => {
       3.5,
     );
     assert.ok(clipped.every((p) => p.z >= 3.0 && p.z <= 7.5));
+  });
+
+  it("walks the landing between flights with A* instead of a chord", () => {
+    // Two rooms share a wall. The stair tips sit on opposite sides, and the
+    // only opening is a door — a chord along y=0.5 would cut the wall.
+    const landing: FootprintsDocument = {
+      schema_version: "1.0",
+      model_id: "t",
+      coordinate_system: "ifc_world_xy_metres",
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 3 },
+        { global_id: "S3", name: "L3", elevation: 6 },
+      ],
+      spaces: [
+        {
+          global_id: "A",
+          name: "A",
+          storey_global_id: "S2",
+          polygon: [
+            { x: 0, y: 0 },
+            { x: 4, y: 0 },
+            { x: 4, y: 4 },
+            { x: 0, y: 4 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+        },
+        {
+          global_id: "B",
+          name: "B",
+          storey_global_id: "S2",
+          polygon: [
+            { x: 4, y: 0 },
+            { x: 8, y: 0 },
+            { x: 8, y: 4 },
+            { x: 4, y: 4 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+        },
+      ],
+      doors: [
+        {
+          global_id: "D",
+          name: "D",
+          storey_global_id: "S2",
+          point: { x: 4, y: 2 },
+          segment: [
+            { x: 4, y: 1.5 },
+            { x: 4, y: 2.5 },
+          ],
+          incomplete: false,
+          method: "ifc_object_placement",
+        },
+      ],
+      stairs: [
+        {
+          global_id: "ST_LO",
+          name: "Lower",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 0.5, y: 0 },
+            { x: 1.5, y: 0 },
+            { x: 1.5, y: 1 },
+            { x: 0.5, y: 1 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 1, y: 0.5, z: 0 },
+            { x: 1, y: 0.5, z: 3 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+        {
+          global_id: "ST_HI",
+          name: "Upper",
+          storey_global_id: "S2",
+          polygon: [
+            { x: 6.5, y: 0 },
+            { x: 7.5, y: 0 },
+            { x: 7.5, y: 1 },
+            { x: 6.5, y: 1 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 7, y: 0.5, z: 3 },
+            { x: 7, y: 0.5, z: 6 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const graph: ConnectivityGraph = {
+      schema_version: "1.0",
+      model_id: "t",
+      variant: "geometry",
+      nodes: [
+        { id: "space:A", kind: "space", global_id: "A", name: "A", storey_global_id: "S2" },
+        { id: "space:B", kind: "space", global_id: "B", name: "B", storey_global_id: "S2" },
+        { id: "door:D", kind: "door", global_id: "D", name: "D", storey_global_id: "S2" },
+      ],
+      edges: [
+        {
+          id: "sd:A:D",
+          kind: "space_door",
+          source: "space:A",
+          target: "door:D",
+          method: "ifc_rel_space_boundary",
+          inferred: false,
+        },
+        {
+          id: "sd:B:D",
+          kind: "space_door",
+          source: "space:B",
+          target: "door:D",
+          method: "ifc_rel_space_boundary",
+          inferred: false,
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        { storeyId: "S1", points: [{ x: 1, y: 0.5 }, { x: 1, y: 0.5 }] },
+        { storeyId: "S2", points: [{ x: 4, y: 2 }] },
+        { storeyId: "S3", points: [{ x: 7, y: 0.5 }, { x: 7, y: 0.5 }] },
+      ],
+      graphNodeIds: ["stair:ST_LO", "stair:ST_HI"],
+      footprints: landing,
+      graph,
+      modelBounds: { ...localBounds, maxY: 12 },
+    });
+    assert.ok(tubes);
+    const stair = tubes!.find((s) => s.role === "stair");
+    assert.ok(stair);
+    const zs = stair!.points.map((p) => p.z);
+    const span = Math.max(...zs) - Math.min(...zs);
+    assert.ok(span > 0.8, `landing join stayed a chord through the wall, z span=${span}`);
   });
 
   it("lifts Nordic-style survey elevations onto the mesh (not mm crush)", () => {

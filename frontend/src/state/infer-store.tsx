@@ -103,9 +103,10 @@ interface ViewportState {
   ingestOpen: boolean;
   setIngestOpen: (v: boolean) => void;
 
-  // That Open viewer bridge (IFC bytes queued by IngestDialog)
+  // That Open viewer bridge (IFC bytes queued by IngestDialog / library load)
   pendingIfc: { name: string; buffer: Uint8Array } | null;
   queueIfcFile: (file: File) => Promise<void>;
+  queueIfcBuffer: (name: string, buffer: Uint8Array) => void;
   clearPendingIfc: () => void;
   viewerStatus: string;
   setViewerStatus: (message: string, kind?: "info" | "error" | "loading") => void;
@@ -281,6 +282,10 @@ function ViewportProvider({ children }: { children: ReactNode }) {
     setPendingIfc({ name: file.name, buffer: buffer.slice() });
   }, []);
 
+  const queueIfcBuffer = useCallback((name: string, buffer: Uint8Array) => {
+    setPendingIfc({ name, buffer: buffer.slice() });
+  }, []);
+
   const clearPendingIfc = useCallback(() => setPendingIfc(null), []);
 
   const setViewerStatus = useCallback(
@@ -309,6 +314,7 @@ function ViewportProvider({ children }: { children: ReactNode }) {
       setIngestOpen,
       pendingIfc,
       queueIfcFile,
+      queueIfcBuffer,
       clearPendingIfc,
       viewerStatus,
       setViewerStatus,
@@ -325,6 +331,7 @@ function ViewportProvider({ children }: { children: ReactNode }) {
       ingestOpen,
       pendingIfc,
       queueIfcFile,
+      queueIfcBuffer,
       clearPendingIfc,
       viewerStatus,
       setViewerStatus,

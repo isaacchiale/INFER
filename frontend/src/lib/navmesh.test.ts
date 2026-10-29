@@ -13,7 +13,10 @@ import {
   findNearestExitPath,
   invalidatePortalEdgeCosts,
   regionAtPoint,
+  dirtyStoreysForNavmeshUpdate,
   storeysAffectedByExclusionChange,
+  storeysAffectedByGraphChange,
+  verticalLandingPoint,
   warmPortalCoreGraphs,
   type StoreyNavmesh,
 } from "./navmesh.ts";
@@ -115,6 +118,41 @@ describe("navmesh", () => {
     assert.equal(mesh.portals[0]!.inferred, true);
     assert.deepEqual(mesh.portals[0]!.point, { x: 4, y: 2 });
     assert.equal(mesh.portals[0]!.doorGlobalId, "D");
+  });
+
+  it("bakes overlapping walls into wallCutouts so pins miss space∩wall", () => {
+    const withWall: typeof footprints = {
+      ...footprints,
+      walls: [
+        {
+          global_id: "W1",
+          name: "Partition",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 1, y: 0.5 },
+            { x: 1.2, y: 0.5 },
+            { x: 1.2, y: 3.5 },
+            { x: 1, y: 3.5 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+        },
+      ],
+    };
+    const mesh = buildStoreyNavmesh(withWall, graph, "S1");
+    const roomA = mesh.regions.find((r) => r.name === "A" || r.globalId === "A");
+    assert.ok(roomA);
+    assert.equal(roomA!.holes.length, 0);
+    assert.ok(
+      roomA!.wallCutouts.some((h) => h[0]!.x === 1 && h[0]!.y === 0.5),
+      "overlapping wall must be a cutout",
+    );
+    assert.equal(regionAtPoint(mesh, { x: 2, y: 2 })?.globalId, "A");
+    assert.equal(
+      regionAtPoint(mesh, { x: 1.1, y: 2 }),
+      null,
+      "space∩wall must not be a pin hit",
+    );
   });
 
   it("keeps one portal per authored door between the same rooms", () => {
@@ -919,6 +957,135 @@ describe("navmesh", () => {
       assert.deepEqual(stairConnectors!.map((c) => c.storeyId).sort(), ["S1", "S2"]);
     });
 
+    it("picks walk-path endpoints only — ignores mid-turn samples nearer in Z", () => {
+      // Half-turn: mid sample sits at storey height but wrong XY (the turn).
+      const fp: FootprintsDocument = {
+        ...multiStoreyFootprints,
+        storeys: [
+          { global_id: "S1", name: "L1", elevation: 0 },
+          { global_id: "S2", name: "L2", elevation: 3.5 },
+        ],
+        stairs: [
+          {
+            global_id: "ST",
+            name: "HalfTurn",
+            storey_global_id: "S1",
+            polygon: [
+              { x: 0, y: 0 },
+              { x: 4, y: 0 },
+              { x: 4, y: 4 },
+              { x: 0, y: 4 },
+            ],
+            incomplete: false,
+            method: "ifc_placement_bbox",
+            walk_path: [
+              { x: 1, y: 0, z: 0 }, // bottom tip
+              { x: 9, y: 9, z: 3.4 }, // mid-turn — closer to S2 elev, wrong place
+              { x: 1, y: 3, z: 3.5 }, // top tip
+            ],
+            walk_path_method: "mesh_tread_slices",
+          },
+        ],
+      };
+      const top = verticalLandingPoint(fp, "stair:ST", "S2", { x: 0, y: 0 });
+      const bottom = verticalLandingPoint(fp, "stair:ST", "S1", { x: 0, y: 0 });
+      assert.deepEqual(top, { x: 1, y: 3 });
+      assert.deepEqual(bottom, { x: 1, y: 0 });
+      // Must not pick the mid-turn (9,9).
+      assert.notDeepEqual(top, { x: 9, y: 9 });
+    });
+
+    it("lands on the room at the walk tip, not a gross-area parent space, and adds unhealed storeys", () => {
+      // Nordic-style: the graph heals the stair onto a whole-floor IfcSpace
+      // ("1", nested rooms own every grid cell) and never onto the upper floor.
+      const room = (id: string, storey: string, x0: number, x1: number) => ({
+        global_id: id,
+        name: id,
+        storey_global_id: storey,
+        polygon: [
+          { x: x0, y: 0 },
+          { x: x1, y: 0 },
+          { x: x1, y: 10 },
+          { x: x0, y: 10 },
+        ],
+        incomplete: false,
+        method: "ifc_placement_bbox" as const,
+      });
+      const fp: FootprintsDocument = {
+        ...multiStoreyFootprints,
+        storeys: [
+          { global_id: "S1", name: "L1", elevation: 0 },
+          { global_id: "S2", name: "L2", elevation: 3.5 },
+        ],
+        spaces: [
+          room("GROSS", "S1", 0, 40),
+          room("STAIR_ROOM_1", "S1", 0, 5),
+          room("STAIR_ROOM_2", "S2", 0, 5),
+        ],
+        stairs: [
+          {
+            global_id: "ST",
+            name: "Stair",
+            storey_global_id: "S1",
+            polygon: [
+              { x: 1, y: 1 },
+              { x: 4, y: 1 },
+              { x: 4, y: 8 },
+              { x: 1, y: 8 },
+            ],
+            incomplete: false,
+            method: "ifc_placement_bbox",
+            walk_path: [
+              { x: 2, y: 2, z: 0.15 },
+              { x: 2, y: 7, z: 3.1 }, // tops out short of L2 (mezzanine between)
+            ],
+            walk_path_method: "mesh_tread_slices",
+          },
+        ],
+      };
+      const g: ConnectivityGraph = {
+        ...graph,
+        edges: [
+          {
+            id: "vertical:ST:GROSS:geom",
+            kind: "vertical",
+            source: "space:GROSS",
+            target: "stair:ST",
+            method: "geom_stair_space",
+            inferred: true,
+          },
+        ],
+      };
+      const connectors = buildVerticalConnectors(g, fp).get("stair:ST")!;
+      const byStorey = new Map(connectors.map((c) => [c.storeyId, c]));
+      assert.equal(byStorey.get("S1")?.spaceId, "space:STAIR_ROOM_1");
+      assert.equal(byStorey.get("S2")?.spaceId, "space:STAIR_ROOM_2");
+      assert.deepEqual(byStorey.get("S2")?.point, { x: 2, y: 7 });
+    });
+
+    it("falls back to the stair footprint centre when walk_path is missing", () => {
+      const fp: FootprintsDocument = {
+        ...multiStoreyFootprints,
+        stairs: [
+          {
+            global_id: "ST",
+            name: "NoWalk",
+            storey_global_id: "S1",
+            polygon: [
+              { x: 10, y: 10 },
+              { x: 14, y: 10 },
+              { x: 14, y: 14 },
+              { x: 10, y: 14 },
+            ],
+            incomplete: false,
+            method: "ifc_placement_bbox",
+          },
+        ],
+      };
+      const tip = verticalLandingPoint(fp, "stair:ST", "S1", { x: 0, y: 0 });
+      assert.deepEqual(tip, { x: 12, y: 12 });
+    });
+
     it("routes across storeys through a shared stair", () => {
       const meshes = buildAllStoreyNavmeshes(multiStoreyFootprints, multiStoreyGraph);
       assert.equal(meshes.length, 2);
@@ -964,6 +1131,71 @@ describe("navmesh", () => {
       assert.notEqual(nextS1, s1);
       assert.equal(nextS2, s2);
       assert.ok(!nextS1.regions.some((r) => r.spaceId === "space:A"));
+    });
+
+    it("dirties only storeys whose same-floor links changed after a graph replace", () => {
+      const empty = new Set<string>();
+      const previous = buildAllStoreyNavmeshes(multiStoreyFootprints, multiStoreyGraph);
+      const s1 = previous.find((m) => m.storeyId === "S1");
+      const s2 = previous.find((m) => m.storeyId === "S2");
+      assert.ok(s1 && s2);
+
+      const rehealed: ConnectivityGraph = {
+        ...multiStoreyGraph,
+        edges: multiStoreyGraph.edges.filter((e) => e.id !== "space_door:A:D:geom"),
+      };
+      const fromGraph = storeysAffectedByGraphChange(
+        multiStoreyFootprints,
+        multiStoreyGraph,
+        rehealed,
+      );
+      assert.deepEqual([...fromGraph].sort(), ["S1"]);
+
+      const dirty = dirtyStoreysForNavmeshUpdate(
+        multiStoreyFootprints,
+        rehealed,
+        {
+          footprints: multiStoreyFootprints,
+          graph: multiStoreyGraph,
+          excludedNodes: empty,
+          excludedEdges: empty,
+        },
+        empty,
+        empty,
+      );
+      assert.ok(dirty !== "all");
+      assert.deepEqual([...dirty].sort(), ["S1"]);
+
+      const patched = buildStoreyNavmeshesIncremental(
+        previous,
+        multiStoreyFootprints,
+        rehealed,
+        { dirtyStoreyIds: dirty },
+      );
+      assert.notEqual(patched.find((m) => m.storeyId === "S1"), s1);
+      assert.equal(patched.find((m) => m.storeyId === "S2"), s2);
+    });
+
+    it("does not rebuild meshes when only a vertical stair link changed", () => {
+      const empty = new Set<string>();
+      const rehealed: ConnectivityGraph = {
+        ...multiStoreyGraph,
+        edges: multiStoreyGraph.edges.filter((e) => e.id !== "vertical:ST:A:geom"),
+      };
+      const dirty = dirtyStoreysForNavmeshUpdate(
+        multiStoreyFootprints,
+        rehealed,
+        {
+          footprints: multiStoreyFootprints,
+          graph: multiStoreyGraph,
+          excludedNodes: empty,
+          excludedEdges: empty,
+        },
+        empty,
+        empty,
+      );
+      assert.ok(dirty !== "all");
+      assert.equal(dirty.size, 0);
     });
 
     it("fails when the connecting stair landing is blocked", () => {

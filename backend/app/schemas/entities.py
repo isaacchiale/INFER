@@ -14,6 +14,10 @@ class ModelMetadata(BaseModel):
     # upload time). Determines which parser every downstream step reaches
     # for: ifcopenshell for "ifc", the IndoorGML XML parser for "indoorgml".
     source_format: Literal["ifc", "indoorgml"] = "ifc"
+    # SHA-256 of the stored source bytes (post-.ifczip extract). Used to
+    # reuse a prior model_id + derived artifacts when the same file is
+    # uploaded again — avoids another 30+ min LOWZONE rebuild.
+    content_sha256: str | None = None
 
 
 class EntityBase(BaseModel):

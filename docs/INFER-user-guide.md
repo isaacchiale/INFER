@@ -1,6 +1,6 @@
 # INFER user guide
 
-**Word:** [INFER-user-guide.docx](INFER-user-guide.docx) · **Slides:** [INFER-user-guide.pptx](INFER-user-guide.pptx) (figures under [slides/assets](slides/assets)).
+**Word:** [INFER-user-guide.docx](INFER-user-guide.docx)
 
 **Intelligent Navigation and Facility Environment Reasoning**
 
@@ -206,11 +206,11 @@ If the 3D pane is closed, export uses a simpler extruded-plan stand-in, not full
 
 Still on **Navmesh**, turn on **Evacuation load**.
 
-INFER pretends every **unblocked** room walks to its nearest exit and **heats** the doors and stairs that would carry the most traffic. Larger rooms count for more than tiny ones (~area, not a real headcount file). Rooms you **blocked** are omitted (they do not generate traffic).
+INFER pretends every **unblocked** room walks to its nearest **building** exit (stairs are hops, not destinations) and **heats only the doors and stairs** that would carry that traffic. Room distance-to-exit is **not** painted on the plan. Larger rooms count for more than tiny ones (~area / 10 m², not a real headcount file). Rooms you **blocked** are omitted (they do not generate traffic).
 
 - You may see **computing…** on a big building.
 - Blocking a door or a room **changes the heat**.
-- **Worst bottlenecks** (top-right list): ranked doors/stairs; click a row to jump 2D storey and **fly 3D** to that opening.
+- **Worst bottlenecks** (bottom-right, above the legend bar): ranked doors/stairs; click a row to **select** that opening, jump 2D storey, and **fly 3D** there.
 
 This is a **planning sketch**, not a certified fire-engineering model.
 

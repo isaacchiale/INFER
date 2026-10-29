@@ -1,7 +1,8 @@
-"""Build docs/INFER-user-guide.docx from docs/INFER-user-guide.md."""
+"""Build a Word doc from a markdown file (user guide by default)."""
 
 from __future__ import annotations
 
+import argparse
 import re
 from pathlib import Path
 
@@ -43,7 +44,13 @@ def _add_mixed(paragraph, text: str, *, size: int = 11) -> None:
 
 
 def main() -> None:
-    lines = MD_PATH.read_text(encoding="utf-8").splitlines()
+    ap = argparse.ArgumentParser(description="Markdown → Word (Calibri, tables, fenced code).")
+    ap.add_argument("--md", type=Path, default=MD_PATH)
+    ap.add_argument("--out", type=Path, default=DOC_PATH)
+    args = ap.parse_args()
+    md_path: Path = args.md if args.md.is_absolute() else ROOT / args.md
+    out_path: Path = args.out if args.out.is_absolute() else ROOT / args.out
+    lines = md_path.read_text(encoding="utf-8").splitlines()
     doc = Document()
     style = doc.styles["Normal"]
     style.font.name = "Calibri"
@@ -149,12 +156,12 @@ def main() -> None:
     flush_table()
     flush_code()
     try:
-        doc.save(DOC_PATH)
-        print(f"Wrote {DOC_PATH}")
+        doc.save(out_path)
+        print(f"Wrote {out_path}")
     except PermissionError:
-        fallback = DOC_PATH.with_name("INFER-user-guide-updated.docx")
+        fallback = out_path.with_name(f"{out_path.stem}-updated{out_path.suffix}")
         doc.save(fallback)
-        print(f"Locked {DOC_PATH.name}; wrote {fallback}")
+        print(f"Locked {out_path.name}; wrote {fallback}")
 
 
 if __name__ == "__main__":

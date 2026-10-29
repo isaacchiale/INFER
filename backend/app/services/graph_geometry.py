@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import time
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -17,6 +19,7 @@ from app.schemas.footprints import (
 )
 from app.schemas.graph import ConnectivityGraph, GraphEdge, GraphNode
 
+logger = logging.getLogger(__name__)
 
 # Legacy clearance when a door has no facing normal (old footprints.json).
 DOOR_CLEARANCE_M = 1.0
@@ -193,6 +196,29 @@ def _closest_point_on_polygon(
     return best_pt, best_d
 
 
+def _edge_dist_and_closest(
+    x: float, y: float, polygon: list[Point2D]
+) -> tuple[float, Point2D]:
+    """Min distance to polygon edges + closest point (no point-in-polygon test).
+
+    Used for frontage sampling where the probe sits on the other room's
+    outline, so an interior test would only add cost.
+    """
+    if len(polygon) < 1:
+        return float("inf"), Point2D(x=x, y=y)
+    best_pt = polygon[0]
+    best_d = float("inf")
+    n = len(polygon)
+    for i in range(n):
+        a = polygon[i]
+        b = polygon[(i + 1) % n]
+        q, d = _closest_point_on_segment(x, y, a.x, a.y, b.x, b.y)
+        if d < best_d:
+            best_d = d
+            best_pt = q
+    return best_d, best_pt
+
+
 # Cosine threshold when both contacts are outside the door: approach directions
 # must be roughly opposite. -0.35 ⇒ angle ≳ ~110° (rejects ~90° corner false pairs).
 DOOR_BETWEEN_DOT_MAX = -0.35
@@ -342,17 +368,26 @@ def _sample_polygon_boundary(
 
 
 def _interface_length_and_gap(
-    a: SpaceFootprint, b: SpaceFootprint, gap_max: float = INTERFACE_GAP_MAX_M
+    a: SpaceFootprint,
+    b: SpaceFootprint,
+    gap_max: float = INTERFACE_GAP_MAX_M,
+    *,
+    samples_a: list[Point2D] | None = None,
+    samples_b: list[Point2D] | None = None,
 ) -> tuple[float, float]:
-    """Shared-frontage length + mean gap. Length 0 if no interface."""
+    """Shared-frontage length + mean gap. Length 0 if no interface.
+
+    Optional ``samples_a`` / ``samples_b`` reuse precomputed boundary samples
+    so a storey-wide heal does not rescan every polygon for every neighbour.
+    """
     if len(a.polygon) < 3 or len(b.polygon) < 3:
         return 0.0, float("inf")
     hits: list[float] = []
-    for p in _sample_polygon_boundary(a.polygon):
+    for p in samples_a if samples_a is not None else _sample_polygon_boundary(a.polygon):
         d = _dist_point_to_polygon(p.x, p.y, b.polygon)
         if d <= gap_max:
             hits.append(d)
-    for p in _sample_polygon_boundary(b.polygon):
+    for p in samples_b if samples_b is not None else _sample_polygon_boundary(b.polygon):
         d = _dist_point_to_polygon(p.x, p.y, a.polygon)
         if d <= gap_max:
             hits.append(d)
@@ -396,23 +431,34 @@ def _boundary_samples_arclen(
 
 
 def _frontage_strip_samples(
-    a: SpaceFootprint, b: SpaceFootprint, gap_max: float = INTERFACE_GAP_MAX_M
+    a: SpaceFootprint,
+    b: SpaceFootprint,
+    gap_max: float = INTERFACE_GAP_MAX_M,
+    *,
+    boundary_a: list[tuple[float, Point2D]] | None = None,
+    perimeter_a: float | None = None,
 ) -> tuple[list[tuple[float, Point2D]], float]:
     """
     Samples along the shared frontage in A's outline order.
 
     Each item is (arc length along A, midpoint in the strip toward B).
     Disjoint contact patches stay separated by large arc gaps.
+
+    Optional ``boundary_a`` / ``perimeter_a`` reuse a precomputed arc-length
+    sampling of A so a storey heal does not resample every neighbour.
     """
     if len(a.polygon) < 3 or len(b.polygon) < 3:
         return [], 0.0
-    boundary, perimeter = _boundary_samples_arclen(a.polygon)
+    if boundary_a is None or perimeter_a is None:
+        boundary, perimeter = _boundary_samples_arclen(a.polygon)
+    else:
+        boundary, perimeter = boundary_a, perimeter_a
     samples: list[tuple[float, Point2D]] = []
     for s, p in boundary:
-        d = _dist_point_to_polygon(p.x, p.y, b.polygon)
+        # One edge pass for distance + closest (avoids PIP + a second loop).
+        d, q = _edge_dist_and_closest(p.x, p.y, b.polygon)
         if d > gap_max:
             continue
-        q, _ = _closest_point_on_polygon(p, b.polygon)
         mid = Point2D(x=0.5 * (p.x + q.x), y=0.5 * (p.y + q.y))
         samples.append((s, mid))
     return samples, perimeter
@@ -737,6 +783,9 @@ def _strip_clear_portal(
     b: SpaceFootprint,
     wall_grid: dict[tuple[int, int], list[WallFootprint]],
     void_portals: list[VoidPortal],
+    *,
+    samples: list[tuple[float, Point2D]] | None = None,
+    perimeter: float | None = None,
 ) -> Point2D | None:
     """
     If the facing strip has a clear span ≥ MIN_CLEAR_SPAN_M after wall hits and
@@ -747,8 +796,12 @@ def _strip_clear_portal(
     ``_build_wall_grid`` — built once per storey by the caller, since this
     runs per space pair and a per-call flat scan of every storey wall doesn't
     scale on a real building.
+
+    Optional ``samples`` / ``perimeter`` skip a second frontage scan when the
+    caller already built them for the interface-length gate.
     """
-    samples, perimeter = _frontage_strip_samples(a, b)
+    if samples is None or perimeter is None:
+        samples, perimeter = _frontage_strip_samples(a, b)
     if len(samples) < 2:
         return None
 
@@ -775,13 +828,42 @@ def _strip_is_walkable(
     return _strip_clear_portal(a, b, _build_wall_grid(walls), void_portals) is not None
 
 
+def _doors_by_space_index(
+    linked_door_spaces: set[tuple[str, str]],
+) -> dict[str, set[str]]:
+    """Map ``space:…`` → set of ``door:…`` already linked to it."""
+    out: dict[str, set[str]] = {}
+    for door_id, space_id in linked_door_spaces:
+        out.setdefault(space_id, set()).add(door_id)
+    return out
+
+
+def _spaces_by_door_index(
+    linked_door_spaces: set[tuple[str, str]],
+) -> dict[str, set[str]]:
+    """Map ``door:…`` → set of ``space:…`` already linked to it."""
+    out: dict[str, set[str]] = {}
+    for door_id, space_id in linked_door_spaces:
+        out.setdefault(door_id, set()).add(space_id)
+    return out
+
+
 def _spaces_already_door_linked(
-    a_id: str, b_id: str, linked_door_spaces: set[tuple[str, str]]
+    a_id: str,
+    b_id: str,
+    doors_by_space: dict[str, set[str]],
 ) -> bool:
-    """True if some door already links both spaces (space–door–space covered)."""
-    doors_a = {did for (did, sid) in linked_door_spaces if sid == a_id}
-    doors_b = {did for (did, sid) in linked_door_spaces if sid == b_id}
-    return bool(doors_a & doors_b)
+    """True if some door already links both spaces (space–door–space covered).
+
+    ``doors_by_space`` is a prebuilt index (see ``_doors_by_space_index``).
+    Scanning the raw ``(door, space)`` set here used to be O(links) per
+    space pair and dominated heal time on large floors.
+    """
+    doors_a = doors_by_space.get(a_id)
+    doors_b = doors_by_space.get(b_id)
+    if not doors_a or not doors_b:
+        return False
+    return not doors_a.isdisjoint(doors_b)
 
 
 def _opening_on_interface(
@@ -835,7 +917,10 @@ def _space_aabb(space: SpaceFootprint) -> tuple[float, float, float, float] | No
 
 
 def _spaces_intersecting_inflated_door(
-    door: DoorPortal, spaces: list[SpaceFootprint]
+    door: DoorPortal,
+    spaces: list[SpaceFootprint],
+    *,
+    space_aabbs: dict[str, tuple[float, float, float, float]] | None = None,
 ) -> list[SpaceFootprint]:
     box = _door_aabb(door)
     if box is None:
@@ -843,7 +928,10 @@ def _spaces_intersecting_inflated_door(
     inflated = _inflate_aabb(box, DOOR_INFLATE_M)
     out: list[SpaceFootprint] = []
     for space in spaces:
-        sb = _space_aabb(space)
+        if space_aabbs is not None:
+            sb = space_aabbs.get(space.global_id)
+        else:
+            sb = _space_aabb(space)
         if sb is None:
             continue
         if _aabb_intersects(inflated, sb):
@@ -999,6 +1087,8 @@ def _pick_second_space_oriented(
     nx, ny = nx / L, ny / L
     ox, oy = door.point.x, door.point.y
     skip = {ifc_space.global_id}
+    # Hoisted out of the candidate loop — same for every ray hit.
+    ifc_contains = _point_in_polygon(ox, oy, ifc_space.polygon)
 
     best: tuple[float, SpaceFootprint] | None = None
     for dx, dy in ((nx, ny), (-nx, -ny)):
@@ -1009,7 +1099,6 @@ def _pick_second_space_oriented(
             if t is None or t > DOOR_RAY_MAX_M + 1e-9:
                 continue
             # If IFC space already contains the door, require a further hit.
-            ifc_contains = _point_in_polygon(ox, oy, ifc_space.polygon)
             if ifc_contains and t <= 1e-6:
                 continue
             if best is None or t < best[0] or (
@@ -1242,6 +1331,18 @@ def _footprint_contained(child: SpaceFootprint, parent: SpaceFootprint) -> bool:
     """
     if len(child.polygon) < 3 or len(parent.polygon) < 3:
         return False
+    # Child bbox must sit inside the parent's padded bbox or containment is
+    # impossible — skips the vertex probes for the common non-nested case.
+    cb = _polygon_bbox(child.polygon)
+    pb = _polygon_bbox(parent.polygon)
+    if cb is not None and pb is not None:
+        if (
+            cb[0] < pb[0] - 1e-6
+            or cb[1] < pb[1] - 1e-6
+            or cb[2] > pb[2] + 1e-6
+            or cb[3] > pb[3] + 1e-6
+        ):
+            return False
     probes = _inset_toward_centroid(child.polygon)
     inside = sum(1 for p in probes if _point_in_space_footprint(p.x, p.y, parent))
     if inside / len(probes) < NESTED_CHILD_VERTEX_IN_PARENT:
@@ -1418,6 +1519,12 @@ def build_geometry_graph(
             return True
         return bool(storey_gid) and storey_gid in storey_filter
 
+    # O(1) lookups for "which spaces does this door already touch?" and
+    # "do these two spaces already share a door?" — rebuilt once here and
+    # kept in sync as geom door edges are added below.
+    doors_by_space = _doors_by_space_index(linked_door_spaces)
+    spaces_by_door = _spaces_by_door_index(linked_door_spaces)
+
     # --- Door healing ---
     # Cap: a door has at most 2 space links total (IFC ∪ geom).
     #   ≥2 IFC links → skip door entirely
@@ -1450,6 +1557,13 @@ def build_geometry_graph(
             return _all_usable_spaces
         return _spaces_by_storey.get(storey, []) + _storey_less_spaces
 
+    space_aabbs: dict[str, tuple[float, float, float, float]] = {}
+    for s in _all_usable_spaces:
+        box = _space_aabb(s)
+        if box is not None:
+            space_aabbs[s.global_id] = box
+
+    t_doors = time.perf_counter()
     for door in footprints.doors:
         door_id = f"door:{door.global_id}"
         if door_id not in node_by_id:
@@ -1461,9 +1575,7 @@ def build_geometry_graph(
         if not _on_heal_storey(door.storey_global_id):
             continue
 
-        existing_space_ids = sorted(
-            sid for (did, sid) in linked_door_spaces if did == door_id
-        )
+        existing_space_ids = sorted(spaces_by_door.get(door_id, ()))
         if len(existing_space_ids) >= 2:
             continue
 
@@ -1473,7 +1585,9 @@ def build_geometry_graph(
 
         to_add: list[SpaceFootprint] = []
         if door.normal is not None:
-            candidates = _spaces_intersecting_inflated_door(door, storey_spaces)
+            candidates = _spaces_intersecting_inflated_door(
+                door, storey_spaces, space_aabbs=space_aabbs
+            )
             if len(existing_space_ids) == 1:
                 ifc_gid = existing_space_ids[0].removeprefix("space:")
                 ifc_fp = space_fp_by_gid.get(ifc_gid)
@@ -1524,26 +1638,43 @@ def build_geometry_graph(
             )
             edge_ids.add(eid)
             linked_door_spaces.add((door_id, space_id))
+            spaces_by_door.setdefault(door_id, set()).add(space_id)
+            doors_by_space.setdefault(space_id, set()).add(door_id)
+
+    logger.info(
+        "geometry heal doors done in %.1fs (doors=%d)",
+        time.perf_counter() - t_doors,
+        len(footprints.doors or []),
+    )
 
     # --- Space↔space heal (interface-first) ---
     # Only link rooms that share a plan interface; openings must lie on that
     # interface. Do not pick "nearest two rooms to an opening" (that crossed walls).
+    t_spaces = time.perf_counter()
     _heal_space_space_interfaces(
         footprints=footprints,
         node_by_id=node_by_id,
         edges=edges,
         edge_ids=edge_ids,
         linked_space_pairs=linked_space_pairs,
-        linked_door_spaces=linked_door_spaces,
+        doors_by_space=doors_by_space,
         excluded_node_ids=excluded,
         only_storeys=storey_filter,
+    )
+    logger.info(
+        "geometry heal space↔space done in %.1fs",
+        time.perf_counter() - t_spaces,
     )
 
     # --- Stair / lift healing ---
     # Own storey + next storey up. Per storey: at most one IfcSpace (max ∩ area).
+    t_stairs = time.perf_counter()
     stairs = list(footprints.stairs or [])
     all_spaces = _all_complete_spaces(footprints, excluded)
     space_by_id = {f"space:{s.global_id}": s for s in all_spaces}
+    spaces_by_stair: dict[str, set[str]] = {}
+    for sid, spid in linked_stair_spaces:
+        spaces_by_stair.setdefault(sid, set()).add(spid)
 
     for stair in stairs:
         stair_id = f"stair:{stair.global_id}"
@@ -1567,9 +1698,7 @@ def build_geometry_graph(
         for storey_gid in heal_storeys:
             # If IFC already linked this stair to any space on this storey, skip.
             already = False
-            for sid, spid in linked_stair_spaces:
-                if sid != stair_id:
-                    continue
+            for spid in spaces_by_stair.get(stair_id, ()):
                 sp = space_by_id.get(spid)
                 if sp is not None and sp.storey_global_id == storey_gid:
                     already = True
@@ -1614,8 +1743,20 @@ def build_geometry_graph(
             )
             edge_ids.add(eid)
             linked_stair_spaces.add((stair_id, space_id))
+            spaces_by_stair.setdefault(stair_id, set()).add(space_id)
 
+    logger.info(
+        "geometry heal stairs done in %.1fs (stairs=%d)",
+        time.perf_counter() - t_stairs,
+        len(stairs),
+    )
+
+    t_nested = time.perf_counter()
     annotated = _annotate_nested_parents(nodes, footprints)
+    logger.info(
+        "geometry heal nested-parent annotate done in %.1fs",
+        time.perf_counter() - t_nested,
+    )
     return ConnectivityGraph(
         model_id=ifc_graph.model_id,
         variant="geometry",
@@ -1698,7 +1839,7 @@ def _heal_space_space_interfaces(
     edges: list[GraphEdge],
     edge_ids: set[str],
     linked_space_pairs: set[tuple[str, str]],
-    linked_door_spaces: set[tuple[str, str]],
+    doors_by_space: dict[str, set[str]],
     excluded_node_ids: set[str] | None = None,
     only_storeys: set[str] | None = None,
 ) -> None:
@@ -1731,6 +1872,9 @@ def _heal_space_space_interfaces(
         for o in (footprints.openings or [])
         if _opening_eligible_for_heal(o) and o.point is not None
     ]
+    openings_by_storey: dict[str | None, list] = {}
+    for o in eligible_openings:
+        openings_by_storey.setdefault(o.storey_global_id, []).append(o)
 
     by_storey: dict[str, list[SpaceFootprint]] = {}
     for s in spaces:
@@ -1741,67 +1885,109 @@ def _heal_space_space_interfaces(
         walls_by_storey.setdefault(w.storey_global_id, []).append(w)
 
     # Bounding boxes let the O(spaces^2) pair loop below skip the expensive
-    # boundary-sampling test (_interface_length_and_gap) for pairs nowhere
-    # near each other — the common case on a large floor.
+    # frontage/strip tests for pairs nowhere near each other — the common
+    # case on a large floor.
     bbox_by_space: dict[str, tuple[float, float, float, float]] = {}
     for s in spaces:
         bbox = _polygon_bbox(s.polygon)
         if bbox is not None:
             bbox_by_space[s.global_id] = bbox
 
-    for storey_gid, group in by_storey.items():
-        if only_storeys is not None and storey_gid not in only_storeys:
-            continue
+    # Arc-length boundary samples reused across every neighbour of a space.
+    arclen_by_gid: dict[str, tuple[list[tuple[float, Point2D]], float]] = {}
+
+    storey_items = [
+        (gid, group)
+        for gid, group in by_storey.items()
+        if only_storeys is None or gid in only_storeys
+    ]
+    for storey_i, (storey_gid, group) in enumerate(storey_items, start=1):
+        t_storey = time.perf_counter()
         storey_walls = list(walls_by_storey.get(storey_gid, []))
         storey_walls.extend(walls_by_storey.get(None, []))
         storey_wall_grid = _build_wall_grid(storey_walls)
         void_portals = _void_portals_on_storey(footprints, storey_gid)
+        storey_openings = list(openings_by_storey.get(storey_gid, ()))
+        # Openings with no storey tag are still eligible on every floor
+        # (matches the previous "skip only when storey is set and differs").
+        storey_openings.extend(openings_by_storey.get(None, ()))
+
+        for s in group:
+            if s.global_id not in arclen_by_gid:
+                arclen_by_gid[s.global_id] = _boundary_samples_arclen(s.polygon)
 
         for i, a in enumerate(group):
             a_bbox = bbox_by_space.get(a.global_id)
+            a_boundary, a_peri = arclen_by_gid[a.global_id]
             for b in group[i + 1 :]:
                 a_id = f"space:{a.global_id}"
                 b_id = f"space:{b.global_id}"
                 lo, hi = (a_id, b_id) if a_id < b_id else (b_id, a_id)
                 if (lo, hi) in linked_space_pairs:
                     continue
-                if _spaces_already_door_linked(a_id, b_id, linked_door_spaces):
-                    continue
 
                 b_bbox = bbox_by_space.get(b.global_id)
+                # Cheap bbox prune before door-link / interface work.
                 if (
                     a_bbox is not None
                     and b_bbox is not None
                     and not _bboxes_overlap(a_bbox, b_bbox, INTERFACE_GAP_MAX_M)
                 ):
                     continue
+                if _spaces_already_door_linked(a_id, b_id, doors_by_space):
+                    continue
 
-                length, _mean_gap = _interface_length_and_gap(a, b)
-                if length < MIN_INTERFACE_LEN_M:
+                # Frontage samples are also the interface-length gate: for a
+                # shared wall, A's samples within gap of B match the old
+                # dual-sided length when contacts are symmetric (typical
+                # partitions). Doing this once avoids a second full boundary
+                # scan per pair before strip walkability.
+                frontage, peri = _frontage_strip_samples(
+                    a,
+                    b,
+                    boundary_a=a_boundary,
+                    perimeter_a=a_peri,
+                )
+                if len(frontage) * INTERFACE_SAMPLE_M < MIN_INTERFACE_LEN_M:
                     continue
 
                 local_voids: list[VoidPortal] = []
                 for portal in void_portals:
                     p = portal.point
                     limit = INTERFACE_GAP_MAX_M + portal.reach()
+                    # Necessary AABB test for "within limit of BOTH rooms":
+                    # point ∈ inflate(A) ∩ inflate(B). Using the union of the
+                    # two rooms (old filter) kept almost every door on the
+                    # floor as a candidate and dominated strip heal time.
+                    if a_bbox is not None and b_bbox is not None:
+                        ix0 = max(a_bbox[0] - limit, b_bbox[0] - limit)
+                        iy0 = max(a_bbox[1] - limit, b_bbox[1] - limit)
+                        ix1 = min(a_bbox[2] + limit, b_bbox[2] + limit)
+                        iy1 = min(a_bbox[3] + limit, b_bbox[3] + limit)
+                        if ix0 > ix1 or iy0 > iy1:
+                            continue
+                        if not (ix0 <= p.x <= ix1 and iy0 <= p.y <= iy1):
+                            continue
                     da = _dist_point_to_polygon(p.x, p.y, a.polygon)
                     db = _dist_point_to_polygon(p.x, p.y, b.polygon)
                     if da <= limit and db <= limit:
                         local_voids.append(portal)
 
-                strip_portal = _strip_clear_portal(a, b, storey_wall_grid, local_voids)
+                strip_portal = _strip_clear_portal(
+                    a,
+                    b,
+                    storey_wall_grid,
+                    local_voids,
+                    samples=frontage,
+                    perimeter=peri,
+                )
                 if strip_portal is None:
                     continue
 
                 # Tag an IFC opening on the interface for metadata only.
                 # Portal stays the clear-span centre (never furniture/cabinet XY).
                 edge_gid: str | None = None
-                for opening in eligible_openings:
-                    if (
-                        opening.storey_global_id
-                        and opening.storey_global_id != storey_gid
-                    ):
-                        continue
+                for opening in storey_openings:
                     assert opening.point is not None
                     if _opening_on_interface(opening.point, a, b):
                         edge_gid = opening.global_id
@@ -1829,6 +2015,15 @@ def _heal_space_space_interfaces(
                 )
                 edge_ids.add(eid)
                 linked_space_pairs.add((lo, hi))
+
+        logger.info(
+            "geometry heal storey %d/%d spaces=%d voids=%d in %.1fs",
+            storey_i,
+            len(storey_items),
+            len(group),
+            len(void_portals),
+            time.perf_counter() - t_storey,
+        )
 
 
 def _opening_eligible_for_heal(opening: OpeningPortal) -> bool:

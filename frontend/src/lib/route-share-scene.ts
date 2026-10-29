@@ -240,8 +240,11 @@ export function buildRouteShareScene(
     for (const item of footprints.furniture ?? []) {
       if (item.incomplete || item.polygon.length < 3) continue;
       if (item.storey_global_id != null && item.storey_global_id !== segment.storeyId) continue;
-      if (furnitureAdded.has(item.global_id)) continue;
-      furnitureAdded.add(item.global_id);
+      // Railings are sliced per storey under the same IFC global_id — key by
+      // storey so each level keeps its own plan slice (not the first only).
+      const furnitureKey = `${item.global_id}::${item.storey_global_id ?? segment.storeyId}`;
+      if (furnitureAdded.has(furnitureKey)) continue;
+      furnitureAdded.add(furnitureKey);
       scene.add(
         tuneMaterial(prism(item.polygon, elevationM, FURNITURE_HEIGHT_M, FURNITURE_COLOR), {
           metalness: 0.15,

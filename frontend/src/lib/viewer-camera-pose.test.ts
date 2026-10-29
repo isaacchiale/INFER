@@ -12,6 +12,7 @@ import {
   pointInBuildingBounds,
   resolveCoordAxisFrame,
   storeyIdForElevation,
+  typicalStoreyGapM,
   threeAabbCentre,
   threePositionToPlanPose,
   threeToIfcPlanResolved,
@@ -58,6 +59,11 @@ describe("viewer-camera-pose", () => {
     assert.equal(storeyIdForElevation(storeys, 57.1), "L1");
     assert.equal(storeyIdForElevation(storeys, 58.95), "P");
     assert.equal(storeyIdForElevation(storeys, 59.75), "L2");
+  });
+
+  it("uses the median floor-to-floor gap, ignoring a near-duplicate mark", () => {
+    const elevs = [7.4, 7.45, 12.25, 15.05, 17.85, 85.05, 87.85];
+    assert.ok(Math.abs(typicalStoreyGapM(elevs) - 2.8) < 1e-6);
   });
 
   it("checks building AABB with margin", () => {
@@ -135,6 +141,21 @@ describe("viewer-camera-pose", () => {
     assert.equal(resolveCoordAxisFrame(inv, modelBounds, footprints), "zup");
   });
 
+  it("prefers the axis frame that lands inside the footprint AABB", () => {
+    // Restored Z-up IFC: (x,y,z)=(5,32,55). Yup would read plan y=-55 (outside).
+    const inv = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 32, 55, 1];
+    const modelBounds = {
+      minX: -10,
+      maxX: 10,
+      minY: 0,
+      maxY: 12,
+      minZ: -10,
+      maxZ: 10,
+    };
+    const footprints = { minX: -5, maxX: 16, minY: 20, maxY: 43 };
+    assert.equal(resolveCoordAxisFrame(inv, modelBounds, footprints), "zup");
+  });
+
   it("falls back to centre translation without a coordination matrix", () => {
     const footprints = { minX: 100, maxX: 110, minY: -20, maxY: 0 };
     const box = {
@@ -162,6 +183,26 @@ describe("viewer-camera-pose", () => {
     };
     const elev = ifcElevationFromThree(3.45, box, [55.6768, 59.1312, 62.89]);
     assert.ok(Math.abs(elev - (3.45 + 55.6768)) < 1e-6);
+  });
+
+  it("does not push the camera up a storey when the mesh already uses storey metres", () => {
+    // LOWZONE: pits sit below the first storey, floors are at placement Z.
+    const box = {
+      minX: 0,
+      maxX: 40,
+      minY: 3.9,
+      maxY: 93,
+      minZ: 0,
+      maxZ: 40,
+    };
+    const storeys = [7.4, 7.45, 12.25, 15.05, 87.85];
+    const eyeOnFirst = 7.45 + 1.6;
+    const elev = ifcElevationFromThree(eyeOnFirst, box, storeys);
+    assert.ok(Math.abs(elev - eyeOnFirst) < 1e-6, `expected raw Y, got ${elev}`);
+    assert.equal(storeyIdForElevation(
+      storeys.map((elevation, i) => ({ global_id: `S${i}`, elevation })),
+      elev,
+    ), "S1");
   });
 
   it("lifts IFC plan to Three with Y-up flip and elevation offset", () => {

@@ -146,6 +146,37 @@ def test_upload_rejects_oversized_file(client: TestClient, monkeypatch):
         get_settings.cache_clear()
 
 
+def test_rebuild_from_cached_ifc(client: TestClient):
+    payload = FIXTURE.read_bytes()
+    upload = client.post(
+        "/models",
+        files={"file": ("minimal.ifc", payload, "application/octet-stream")},
+    )
+    assert upload.status_code == 201
+    model_id = upload.json()["model_id"]
+
+    rebuilt = client.post(f"/models/{model_id}/rebuild", params={"background": "false"})
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert rebuilt.json()["status"] == "done"
+
+    entities = client.get(f"/models/{model_id}/entities")
+    assert entities.status_code == 200
+    assert any(s["name"] == "Room 101" for s in entities.json()["spaces"])
+    footprints = client.get(f"/models/{model_id}/footprints")
+    assert footprints.status_code == 200
+    graph = client.get(f"/models/{model_id}/graph", params={"variant": "geometry"})
+    assert graph.status_code == 200
+    assert graph.json()["variant"] == "geometry"
+
+    # A second rebuild must not report "done" from the files already on disk
+    # while the worker is still running.
+    started = client.post(f"/models/{model_id}/rebuild", params={"background": "true"})
+    assert started.status_code == 202
+    status = client.get(f"/models/{model_id}/rebuild/build-status")
+    assert status.status_code == 200
+    assert status.json()["status"] in {"running", "done"}
+
+
 def test_indoorgml_upload_extract_footprints_and_graph(client: TestClient):
     """Full ingest flow (upload -> extract -> footprints -> graph) through
     the real HTTP API for an IndoorGML file — the same sequence

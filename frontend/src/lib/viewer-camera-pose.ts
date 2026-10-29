@@ -123,8 +123,13 @@ export function coordinatedToIfcPlan(
 
 /**
  * Decide once per model how to read coordinates undone by the coordination
- * matrix. Probes the model AABB centre and keeps the reading whose plan XY
- * lands closest to the footprint centre.
+ * matrix. Probes the model AABB centre.
+ *
+ * Prefer the reading that lands **inside** the footprint AABB — a wrong
+ * zup/yup swap turns survey height into plan Y and parks the camera dot
+ * "outside building" while you are clearly indoors (Nordic / survey IFCs).
+ * When both (or neither) are inside, keep the reading closer to the
+ * footprint centre.
  */
 export function resolveCoordAxisFrame(
   coordInverse: Mat4Elements | null,
@@ -135,13 +140,19 @@ export function resolveCoordAxisFrame(
     return "yup";
   }
   const probe = applyMat4Point(threeAabbCentre(modelBounds), coordInverse);
+  const zup = zupPlan(probe);
+  const yup = threeToIfcPlan(probe);
+  const zupIn = pointInBuildingBounds(zup.x, zup.y, footprintBounds, 5);
+  const yupIn = pointInBuildingBounds(yup.x, yup.y, footprintBounds, 5);
+  if (zupIn !== yupIn) return zupIn ? "zup" : "yup";
+
   const fx = 0.5 * (footprintBounds.minX + footprintBounds.maxX);
   const fy = 0.5 * (footprintBounds.minY + footprintBounds.maxY);
   const score = (p: PlanPose) =>
     Number.isFinite(p.x) && Number.isFinite(p.y)
       ? Math.hypot(p.x - fx, p.y - fy)
       : Number.POSITIVE_INFINITY;
-  return score(zupPlan(probe)) <= score(threeToIfcPlan(probe)) ? "zup" : "yup";
+  return score(zup) <= score(yup) ? "zup" : "yup";
 }
 
 /**
@@ -218,8 +229,28 @@ export function applyPlanTranslation(
 }
 
 /**
- * Map Three Y (after COORDINATE_TO_ORIGIN) onto IFC storey elevations.
- * Aligns the model AABB floor with the lowest storey elevation.
+ * Storey marks already live on the mesh Y axis (placement metres). Shifting
+ * by (lowest storey − mesh bottom) would add the foundation/pit depth and
+ * report the camera one floor high. Origin-shifted meshes (storeys at 50 m,
+ * mesh near Y=0) do not overlap and still need that shift.
+ */
+function storeyElevationsOnMeshY(
+  modelBounds: ThreeAabb,
+  storeyElevationsM: number[],
+): boolean {
+  const elevMin = Math.min(...storeyElevationsM);
+  const elevMax = Math.max(...storeyElevationsM);
+  const span = Math.max(elevMax - elevMin, 1e-6);
+  const overlap =
+    Math.min(elevMax, modelBounds.maxY) - Math.max(elevMin, modelBounds.minY);
+  return overlap > span * 0.85;
+}
+
+/**
+ * Map Three Y onto IFC storey elevations.
+ * Origin-shifted meshes align the AABB floor with the lowest storey.
+ * Meshes already in storey metres (LOWZONE) use Three Y as the elevation,
+ * so structure below the first floor does not push the camera up a storey.
  */
 export function ifcElevationFromThree(
   threeY: number,
@@ -227,6 +258,7 @@ export function ifcElevationFromThree(
   storeyElevationsM: number[],
 ): number {
   if (!modelBounds || !storeyElevationsM.length) return threeY;
+  if (storeyElevationsOnMeshY(modelBounds, storeyElevationsM)) return threeY;
   const minStorey = Math.min(...storeyElevationsM);
   return threeY + (minStorey - modelBounds.minY);
 }
@@ -360,6 +392,21 @@ export function ifcPlanToUncoordinatedThree(
   return { x, y: elevation, z: -y };
 }
 
+/** Fraction of storey height kept when isolating a floor (open-top plate). */
+export const STOREY_ISOLATE_HEIGHT_RATIO = 0.85;
+
+/** Median floor-to-floor gap (metres), ignoring near-duplicate storey marks. */
+export function typicalStoreyGapM(storeyElevationsM: number[], fallback = 3.0): number {
+  const sorted = [...storeyElevationsM].sort((a, b) => a - b);
+  const gaps: number[] = [];
+  for (let i = 1; i < sorted.length; i++) {
+    const g = sorted[i]! - sorted[i - 1]!;
+    if (g > 0.2) gaps.push(g);
+  }
+  if (!gaps.length) return fallback;
+  return gaps.slice().sort((a, b) => a - b)[Math.floor(gaps.length / 2)]!;
+}
+
 /** Inverse of ifcElevationFromThree: IFC storey elev → Three Y. */
 export function threeYFromIfcElevation(
   ifcElevation: number,
@@ -367,6 +414,7 @@ export function threeYFromIfcElevation(
   storeyElevationsM: number[],
 ): number {
   if (!modelBounds || !storeyElevationsM.length) return ifcElevation;
+  if (storeyElevationsOnMeshY(modelBounds, storeyElevationsM)) return ifcElevation;
   const minStorey = Math.min(...storeyElevationsM);
   return ifcElevation - (minStorey - modelBounds.minY);
 }

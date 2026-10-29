@@ -14,9 +14,11 @@ export const LEGEND = {
   stair: "#7C3AED",
   /** Exterior exit portal. */
   exit: "#DC2626",
-  /** Click-to-click / hop route (blue only for paths). */
+  /** Click-to-click / hop route — floor runs. */
   route: "#2563EB",
   routeSoft: "#60A5FA",
+  /** Stair / vertical shaft portion of the 3D route tube. */
+  routeStair: "#DC2626",
   /** Selected room / node fill (sky — not route blue). */
   selected: "#56B4E9",
   selectedFill: "#7DD3FC",

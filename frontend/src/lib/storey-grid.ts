@@ -748,10 +748,15 @@ function cellsScrapeCost(grid: StoreyGrid, cells: number[], lo: number, hi: numb
 const MAX_BEND_RADIUS_M = 2.2;
 /** Ignore heading changes smaller than this — they are already "straight". */
 const MIN_TURN_RAD = (18 * Math.PI) / 180;
-/** Keep this much clearance after the fillet cuts toward the inner wall. */
-const FILLET_CLEAR_KEEP_M = PULL_CLEAR_M;
+/** Fillet may sit closer to walls than string-pull — otherwise door/portal
+ *  corners keep 0.4 m clear and R collapses to nothing (sharp Z-turns). */
+const FILLET_CLEAR_KEEP_M = 0.2;
 /** Each corner may eat at most this fraction of the outgoing edge. */
-const FILLET_EDGE_FRACTION = 0.42;
+const FILLET_EDGE_FRACTION = 0.48;
+/** Smallest fillet/bevel radius still worth drawing (metres). */
+const MIN_FILLET_RADIUS_M = 0.1;
+/** Fallback chamfer inset when a full arc will not fit (metres). */
+const CORNER_BEVEL_M = 0.28;
 
 /** Fill `from`→`to` so the Catmull-Rom display tube cannot bow off the chord. */
 function appendResampled(out: Point2D[], from: Point2D, to: Point2D, spacing: number): void {
@@ -790,9 +795,14 @@ function nudgeClear(grid: StoreyGrid, p: Point2D, block: StepBlock | null): Poin
   return cellCentre(grid, idx);
 }
 
-function samplesWalkable(grid: StoreyGrid, samples: Point2D[], block: StepBlock | null): boolean {
+function samplesWalkable(
+  grid: StoreyGrid,
+  samples: Point2D[],
+  block: StepBlock | null,
+  minClear: number = FILLET_CLEAR_KEEP_M,
+): boolean {
   for (let i = 1; i < samples.length; i++) {
-    if (!segmentClear(grid, samples[i - 1]!, samples[i]!, PULL_CLEAR_M, block)) return false;
+    if (!segmentClear(grid, samples[i - 1]!, samples[i]!, minClear, block)) return false;
   }
   return true;
 }
@@ -835,7 +845,7 @@ function cornerFillet(
   const rWall = inset > 1e-6 ? Math.max(0, clear - FILLET_CLEAR_KEEP_M) / inset : MAX_BEND_RADIUS_M;
   const maxL = Math.min(incomingLeft, outgoingLeft, inLen * FILLET_EDGE_FRACTION, outLen * FILLET_EDGE_FRACTION);
   let R = Math.min(MAX_BEND_RADIUS_M, rWall, maxL / tanHalf);
-  if (R < grid.cell) return null;
+  if (R < MIN_FILLET_RADIUS_M) return null;
 
   const build = (radius: number) => {
     const L = radius * tanHalf;
@@ -856,7 +866,7 @@ function cornerFillet(
       while (sweep >= 0) sweep -= Math.PI * 2;
       if (sweep < -Math.PI - 1e-3) return null;
     }
-    const steps = Math.max(2, Math.ceil((Math.abs(sweep) * radius) / grid.cell));
+    const steps = Math.max(3, Math.ceil((Math.abs(sweep) * radius) / Math.max(grid.cell * 0.5, 0.08)));
     const samples: Point2D[] = [t1];
     for (let s = 1; s < steps; s++) {
       const ang = a1 + (sweep * s) / steps;
@@ -866,12 +876,57 @@ function cornerFillet(
     return { t1, t2, samples };
   };
 
-  for (const radius of [R, R * 0.55]) {
-    if (radius < grid.cell) break;
+  // Try progressively smaller arcs — a tight door corner often only fits ~0.15 m.
+  for (const radius of [R, R * 0.65, R * 0.4, 0.18, 0.12]) {
+    if (radius < MIN_FILLET_RADIUS_M) break;
     const fillet = build(radius);
     if (fillet && samplesWalkable(grid, fillet.samples, block)) return fillet;
   }
   return null;
+}
+
+/**
+ * Flat chamfer when a circular fillet will not fit — still kills the acute
+ * kink that folds TubeGeometry into a ribbon, without needing arc clearance.
+ */
+function cornerBevel(
+  grid: StoreyGrid,
+  block: StepBlock | null,
+  a: Point2D,
+  b: Point2D,
+  c: Point2D,
+  incomingLeft: number,
+  outgoingLeft: number,
+): { t1: Point2D; t2: Point2D; samples: Point2D[] } | null {
+  const inx = b.x - a.x;
+  const iny = b.y - a.y;
+  const outx = c.x - b.x;
+  const outy = c.y - b.y;
+  const inLen = Math.hypot(inx, iny);
+  const outLen = Math.hypot(outx, outy);
+  if (inLen < 1e-6 || outLen < 1e-6) return null;
+  const uix = inx / inLen;
+  const uiy = iny / inLen;
+  const uox = outx / outLen;
+  const uoy = outy / outLen;
+  const dot = Math.max(-1, Math.min(1, uix * uox + uiy * uoy));
+  const delta = Math.acos(dot);
+  if (delta < MIN_TURN_RAD) return null;
+  const inset = Math.min(
+    CORNER_BEVEL_M,
+    incomingLeft * 0.42,
+    outgoingLeft * 0.42,
+    inLen * 0.42,
+    outLen * 0.42,
+  );
+  if (inset < MIN_FILLET_RADIUS_M) return null;
+  const t1 = { x: b.x - uix * inset, y: b.y - uiy * inset };
+  const t2 = { x: b.x + uox * inset, y: b.y + uoy * inset };
+  // One mid-point so Catmull-Rom / TubeGeometry see a soft bend, not a V.
+  const mid = { x: (t1.x + t2.x) * 0.5, y: (t1.y + t2.y) * 0.5 };
+  const samples = [t1, mid, t2];
+  if (!samplesWalkable(grid, samples, block)) return null;
+  return { t1, t2, samples };
 }
 
 /**
@@ -908,7 +963,9 @@ function stringPullCells(grid: StoreyGrid, cells: number[], block: StepBlock | n
 
 /**
  * Round string-pull corners with clearance-limited circular fillets, then
- * resample so Catmull-Rom cannot bow off the walkable line.
+ * resample so Catmull-Rom cannot bow off the walkable line. Falls back to a
+ * short bevel when the arc will not fit — better a soft chamfer than a
+ * ribbon-folding 90° kink at a door.
  */
 function filletAndResample(grid: StoreyGrid, pts: Point2D[], block: StepBlock | null): Point2D[] {
   if (pts.length === 0) return pts;
@@ -923,11 +980,13 @@ function filletAndResample(grid: StoreyGrid, pts: Point2D[], block: StepBlock | 
     const b = pts[i]!;
     const incomingLeft = Math.hypot(b.x - cursor.x, b.y - cursor.y);
     const outgoingLeft = Math.hypot(pts[i + 1]!.x - b.x, pts[i + 1]!.y - b.y);
-    const fillet = cornerFillet(grid, block, pts[i - 1]!, b, pts[i + 1]!, incomingLeft, outgoingLeft);
-    if (fillet && incomingLeft + 1e-6 >= Math.hypot(b.x - fillet.t1.x, b.y - fillet.t1.y)) {
-      appendResampled(out, cursor, fillet.t1, grid.cell);
-      for (let s = 1; s < fillet.samples.length; s++) out.push(fillet.samples[s]!);
-      cursor = fillet.t2;
+    const rounded =
+      cornerFillet(grid, block, pts[i - 1]!, b, pts[i + 1]!, incomingLeft, outgoingLeft) ??
+      cornerBevel(grid, block, pts[i - 1]!, b, pts[i + 1]!, incomingLeft, outgoingLeft);
+    if (rounded && incomingLeft + 1e-6 >= Math.hypot(b.x - rounded.t1.x, b.y - rounded.t1.y)) {
+      appendResampled(out, cursor, rounded.t1, grid.cell);
+      for (let s = 1; s < rounded.samples.length; s++) out.push(rounded.samples[s]!);
+      cursor = rounded.t2;
     } else {
       appendResampled(out, cursor, b, grid.cell);
       cursor = b;

@@ -106,6 +106,40 @@ export function smoothPolylinePathD(points: Point2[]): string {
   return d;
 }
 
+/**
+ * Padding around the room cloud, in multiples of the cloud's own span, that
+ * still counts as part of the plan. Facade walls and a nearby annex sit
+ * inside this. A placement left in file millimetres lands hundreds of
+ * thousands of spans away and would otherwise zoom the floor to a pixel.
+ */
+export const PLAN_FRAME_SPAN_FACTOR = 20;
+
+/** Axis-aligned frame around room outlines. Null when there are no rooms. */
+export function planFrameFromCore(
+  core: Point2[],
+  spanFactor = PLAN_FRAME_SPAN_FACTOR,
+): PlanView | null {
+  const coreBounds = boundsFromPoints(core, 0);
+  if (!coreBounds) return null;
+  const span = Math.max(viewWidth(coreBounds), viewHeight(coreBounds), 1);
+  const pad = Math.max(span * spanFactor, 50);
+  return {
+    minX: coreBounds.minX - pad,
+    minY: coreBounds.minY - pad,
+    maxX: coreBounds.maxX + pad,
+    maxY: coreBounds.maxY + pad,
+  };
+}
+
+export function inPlanFrame(point: Point2, frame: PlanView): boolean {
+  return (
+    point.x >= frame.minX &&
+    point.x <= frame.maxX &&
+    point.y >= frame.minY &&
+    point.y <= frame.maxY
+  );
+}
+
 export function boundsFromPoints(points: Point2[], padRatio = 0.08): PlanView | null {
   if (!points.length) return null;
   let minX = Infinity;

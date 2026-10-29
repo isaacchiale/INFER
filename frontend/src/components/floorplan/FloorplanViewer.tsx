@@ -51,6 +51,8 @@ import {
   IDENTITY_CAMERA,
   boundsFromPoints,
   cameraTransform,
+  inPlanFrame,
+  planFrameFromCore,
   clientDeltaToPan,
   clientToView,
   nearestPortalWithin,
@@ -444,6 +446,27 @@ export function FloorplanViewer({ className }: { className?: string }) {
     setActiveStoreyId,
   ]);
 
+  /**
+   * Room outlines set the camera. Doors, stairs and walls join the frame
+   * only when they sit near those rooms. A wall with no mesh falls back to
+   * a placement box; if that box is still in file millimetres it lands tens
+   * of kilometres away and would zoom every storey down to a pixel.
+   */
+  const spaceFrame = useMemo(() => {
+    if (!footprintsDocument) return null;
+    const core: Point2[] = [];
+    for (const s of footprintsDocument.spaces) {
+      if (s.incomplete || s.polygon.length < 3) continue;
+      for (const p of s.polygon) core.push(p);
+    }
+    return planFrameFromCore(core);
+  }, [footprintsDocument]);
+
+  const inFrame = useCallback(
+    (point: Point2) => (spaceFrame ? inPlanFrame(point, spaceFrame) : true),
+    [spaceFrame],
+  );
+
   const buildingPoints = useMemo(() => {
     if (!footprintsDocument) return [] as Point2[];
     const pts: Point2[] = [];
@@ -452,18 +475,18 @@ export function FloorplanViewer({ className }: { className?: string }) {
       for (const p of s.polygon) pts.push(p);
     }
     for (const d of footprintsDocument.doors) {
-      if (d.point && !d.incomplete) pts.push(d.point);
+      if (d.point && !d.incomplete && inFrame(d.point)) pts.push(d.point);
     }
     for (const st of footprintsDocument.stairs ?? []) {
       if (st.incomplete) continue;
-      for (const p of st.polygon) pts.push(p);
+      for (const p of st.polygon) if (inFrame(p)) pts.push(p);
     }
     for (const w of footprintsDocument.walls ?? []) {
       if (w.incomplete) continue;
-      for (const p of w.polygon) pts.push(p);
+      for (const p of w.polygon) if (inFrame(p)) pts.push(p);
     }
     return pts;
-  }, [footprintsDocument]);
+  }, [footprintsDocument, inFrame]);
 
   const buildingBounds = useMemo(
     () => boundsFromPoints(buildingPoints),
@@ -588,15 +611,36 @@ export function FloorplanViewer({ className }: { className?: string }) {
 
     const coord = hasCoord ? viewerCoordInverse : null;
     const delta = hasCoord ? null : planDeltaRef.current;
-    const mapped = threeToIfcPlanResolved(three, coord, delta, coordAxisFrame);
+    let mapped = threeToIfcPlanResolved(three, coord, delta, coordAxisFrame);
+    let axisFrame = coordAxisFrame;
 
     const meshElev =
       viewerModelBounds && remapElevationsM.length
         ? ifcElevationFromThree(three.y, viewerModelBounds, remapElevationsM)
         : null;
 
-    const elev =
+    let elev =
       useMeshElevation && meshElev != null ? meshElev : mapped.elevation;
+
+    // Safety net: model-level frame can still disagree with a live camera
+    // sample on survey IFCs. If primary XY is outside the building but the
+    // opposite frame lands inside, switch — otherwise the blue dot vanishes
+    // with "outside building" while Fly is clearly indoors.
+    if (
+      hasCoord &&
+      buildingBounds &&
+      !pointInBuildingBounds(mapped.x, mapped.y, buildingBounds)
+    ) {
+      const altFrame = axisFrame === "zup" ? "yup" : "zup";
+      const alt = threeToIfcPlanResolved(three, coord, delta, altFrame);
+      if (pointInBuildingBounds(alt.x, alt.y, buildingBounds)) {
+        mapped = alt;
+        axisFrame = altFrame;
+        if (!(useMeshElevation && meshElev != null)) {
+          elev = alt.elevation;
+        }
+      }
+    }
 
     const plan = { x: mapped.x, y: mapped.y, elevation: elev };
 
@@ -623,7 +667,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
       forward,
       coord,
       delta,
-      coordAxisFrame,
+      axisFrame,
     );
     return { dot: { x: plan.x, y: plan.y, heading }, reason: "tracking" };
   }, [
@@ -688,9 +732,13 @@ export function FloorplanViewer({ className }: { className?: string }) {
   const doors = useMemo(() => {
     if (!footprintsDocument) return [];
     return footprintsDocument.doors.filter(
-      (d) => d.storey_global_id === displayStoreyId && d.point && !d.incomplete,
+      (d) =>
+        d.storey_global_id === displayStoreyId &&
+        d.point &&
+        !d.incomplete &&
+        inFrame(d.point),
     );
-  }, [footprintsDocument, displayStoreyId]);
+  }, [footprintsDocument, displayStoreyId, inFrame]);
 
   /** For the Navmesh view's faint supplementary swing glyph under each door portal dot. */
   const doorsByGlobalId = useMemo(() => {
@@ -707,20 +755,22 @@ export function FloorplanViewer({ className }: { className?: string }) {
     const list = footprintsDocument?.stairs ?? [];
     return list.filter((s) => {
       if (s.incomplete || s.polygon.length < 3) return false;
+      if (!s.polygon.some((p) => inFrame(p))) return false;
       if (s.storey_global_id == null) return true;
       return s.storey_global_id === displayStoreyId;
     });
-  }, [footprintsDocument, displayStoreyId]);
+  }, [footprintsDocument, displayStoreyId, inFrame]);
 
   /** Walls: match storey when known; unassigned walls show on every storey. */
   const walls = useMemo(() => {
     const list = footprintsDocument?.walls ?? [];
     return list.filter((w) => {
       if (w.incomplete || w.polygon.length < 3) return false;
+      if (!w.polygon.some((p) => inFrame(p))) return false;
       if (w.storey_global_id == null) return true;
       return w.storey_global_id === displayStoreyId;
     });
-  }, [footprintsDocument, displayStoreyId]);
+  }, [footprintsDocument, displayStoreyId, inFrame]);
 
   /** Furniture: same storey-matching rule as walls. */
   const furniture = useMemo(() => {
@@ -732,9 +782,12 @@ export function FloorplanViewer({ className }: { className?: string }) {
     // fills storey from mesh Z when containment is missing (re-ingest).
     return list.filter(
       (item) =>
-        item.storey_global_id === displayStoreyId && !item.incomplete && item.polygon.length >= 3,
+        item.storey_global_id === displayStoreyId &&
+        !item.incomplete &&
+        item.polygon.length >= 3 &&
+        item.polygon.some((p) => inFrame(p)),
     );
-  }, [footprintsDocument, displayStoreyId]);
+  }, [footprintsDocument, displayStoreyId, inFrame]);
 
   const overlay = useMemo(() => {
     if (!footprintsDocument || !connectivityRoute?.found || !displayStoreyId) return null;

@@ -14,6 +14,7 @@ import {
   graphPalette,
 } from "@/lib/graph-layout";
 import { exclusionNodeLabel, toastExclusionToggle } from "@/lib/exclusion-toast";
+import { toast } from "sonner";
 import {
   createCytoscapeRuntime,
   type CytoscapeRuntime,
@@ -50,6 +51,7 @@ export function GraphViewer({ className }: { className?: string }) {
     toggleExcludedNode,
     excludedEdgeIds,
     toggleExcludedEdge,
+    replaceExcluded,
     navmeshRoute,
   } = useModelData();
   const { selectedElementIds, focusedElementId, selectElement, setFocusedElementId, setIngestOpen } =
@@ -120,6 +122,29 @@ export function GraphViewer({ className }: { className?: string }) {
   layoutRef.current = layout;
   themeRef.current = theme;
   const graphId = graph ? `${graph.model_id}:${variant}` : null;
+
+  const remainingNestedIds = useMemo(() => {
+    if (!graph || variant !== "geometry") return [];
+    return graph.nodes
+      .filter((n) => n.kind === "space" && n.nested_parent && !excludedNodeIds.has(n.id))
+      .map((n) => n.id);
+  }, [graph, variant, excludedNodeIds]);
+
+  const removeAllNested = () => {
+    if (!remainingNestedIds.length) return;
+    const prevNodes = excludedNodeIds;
+    const prevEdges = excludedEdgeIds;
+    const next = new Set(excludedNodeIds);
+    for (const id of remainingNestedIds) next.add(id);
+    replaceExcluded(next, excludedEdgeIds);
+    const n = remainingNestedIds.length;
+    toast(`Removed ${n} nested space${n === 1 ? "" : "s"}`, {
+      action: {
+        label: "Undo",
+        onClick: () => replaceExcluded(prevNodes, prevEdges),
+      },
+    });
+  };
 
   const spaceCount = useMemo(
     () =>
@@ -480,6 +505,17 @@ export function GraphViewer({ className }: { className?: string }) {
                 ? `Live · ${VARIANT_OPTIONS.find((o) => o.id === variant)?.label ?? variant}`
                 : EMPTY}
             </span>
+            {remainingNestedIds.length > 0 && (
+              <button
+                type="button"
+                className="pointer-events-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-foreground transition-colors hover:bg-muted"
+                title="Remove every nested space"
+                onClick={removeAllNested}
+              >
+                <span className="inline-block size-2 rounded-full bg-[#ef4444]" />
+                {remainingNestedIds.length} nested · remove
+              </button>
+            )}
             {(excludedNodeIds.size > 0 || excludedEdgeIds.size > 0) && (
               <span className="min-w-0 truncate">
                 {[

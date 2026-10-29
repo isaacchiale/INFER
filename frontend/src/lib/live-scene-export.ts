@@ -8,7 +8,12 @@ import {
   spaceStoreyIds,
   storeysMetres,
 } from "@/lib/route-tube";
-import { ifcPlanToThree, type Mat4Elements, type ThreeAabb } from "@/lib/viewer-camera-pose";
+import {
+  ifcPlanToThree,
+  STOREY_ISOLATE_HEIGHT_RATIO,
+  type Mat4Elements,
+  type ThreeAabb,
+} from "@/lib/viewer-camera-pose";
 import type { FootprintsDocument } from "@/types/footprints";
 
 /**
@@ -87,7 +92,7 @@ export type ExportStats = {
  * bare call does not reliably do once a model has a coordination matrix.
  *
  * The per-storey band formula (next storey's elevation, or +3.5m if
- * topmost; band = [elev - 0.25, elev + max(nextElev - elev, 1.5) * 0.78])
+ * topmost; band = [elev - 0.25, elev + max(nextElev - elev, 1.5) * 0.85])
  * matches InferModelViewport's own single-storey clip-band effect exactly,
  * so "one storey's slice" means the same thing here as it does in the live
  * viewer's storey filter.
@@ -140,7 +145,7 @@ export function buildRouteStoreyClipBands(args: {
     const nextElev = i + 1 < ranked.length ? ranked[i + 1]!.elevation : storey.elevation + 3.5;
     const storeyHeight = Math.max(nextElev - storey.elevation, 1.5);
     const minElevM = storey.elevation - 0.25;
-    const maxElevM = storey.elevation + storeyHeight * 0.78;
+    const maxElevM = storey.elevation + storeyHeight * STOREY_ISOLATE_HEIGHT_RATIO;
     const lo = ifcPlanToThree(midX, midY, minElevM, liftOpts);
     const hi = ifcPlanToThree(midX, midY, maxElevM, liftOpts);
     bands.push({ minY: Math.min(lo.y, hi.y), maxY: Math.max(lo.y, hi.y) });

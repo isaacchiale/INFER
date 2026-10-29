@@ -69,9 +69,22 @@ export function IngestDialog() {
       // the "geometry" variant needs them, and building the graph first would
       // make the backend auto-build footprints as a side effect, then this
       // call would rebuild them again from scratch right after.
-      const footprints = await buildModelFootprints(meta.model_id);
+      // Background POST + poll: large models can heal for many minutes; a
+      // silent sync fetch dies as "Failed to fetch" even when the worker
+      // is still fine. Re-upload of the same bytes reuses prior derived.
+      const fmtWait = (label: string, ms: number) => {
+        const mins = Math.floor(ms / 60000);
+        const secs = Math.floor((ms % 60000) / 1000);
+        return mins > 0
+          ? `${label}… ${mins}m ${secs}s (large models can take 10–30+ min)`
+          : `${label}… ${secs}s`;
+      };
+      setStatus("Building space footprints (may take a while)…");
+      const footprints = await buildModelFootprints(meta.model_id, {
+        onWait: (ms) => setStatus(fmtWait("Building space footprints", ms)),
+      });
       setProgress(85);
-      setStatus("Building connectivity graph…");
+      setStatus("Building connectivity graph (may take a while)…");
 
       // "geometry" (not "ifc") so routing works out of the box — plain IFC
       // relations are often too sparse to route on (many real exports have
@@ -79,7 +92,9 @@ export function IngestDialog() {
       // is no longer open by default for someone to discover the toggle that
       // used to be required to get a usable graph. Still just a toggle in
       // Graph Viewer for anyone who wants the raw, unhealed relations back.
-      const graph = await buildModelGraph(meta.model_id, "geometry");
+      const graph = await buildModelGraph(meta.model_id, "geometry", {
+        onWait: (ms) => setStatus(fmtWait("Building connectivity graph", ms)),
+      });
       setProgress(95);
 
       setModelGraph({

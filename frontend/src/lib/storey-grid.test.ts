@@ -155,6 +155,16 @@ describe("storey grid routing", () => {
     }
   });
 
+  it("softens a diagonal door crossing instead of leaving raw 90° kinks", () => {
+    // Approach and exit at opposite corners force a zig-zag through the door;
+    // fillets/bevels must round the kinks so the tube does not fold flat.
+    const { mesh, grid } = setup(footprints, graph);
+    const path = findGridPath(grid, mesh, { x: 1, y: 0.4 }, { x: 7, y: 3.6 });
+    assert.equal(path.found, true);
+    const maxTurn = maxTurnDeg(path.points);
+    assert.ok(maxTurn < 65, `door zig-zag should be bevelled/filleted, max turn ${maxTurn.toFixed(1)}°`);
+  });
+
   it("keeps a corridor path off the wall after smoothing", () => {
     const fp: FootprintsDocument = {
       ...footprints,

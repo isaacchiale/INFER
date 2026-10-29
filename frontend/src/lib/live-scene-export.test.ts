@@ -814,9 +814,9 @@ describe("buildRouteStoreyClipBands", () => {
     assert.ok(bands);
     assert.equal(bands!.length, 1);
     const [band] = bands!;
-    // Formula: minElevM = elev - 0.25, maxElevM = elev + max(nextElev-elev, 1.5)*0.78,
-    // nextElev = 3 (storey s2) here, so minY ~ -0.25, maxY ~ 3*0.78 = 2.34.
+    // Formula: minElevM = elev - 0.25, maxElevM = elev + max(nextElev-elev, 1.5)*0.85,
+    // nextElev = 3 (storey s2) here, so minY ~ -0.25, maxY ~ 3*0.85 = 2.55.
     assert.ok(Math.abs(band!.minY - -0.25) < 0.1, `expected minY near -0.25, got ${band!.minY}`);
-    assert.ok(Math.abs(band!.maxY - 2.34) < 0.1, `expected maxY near 2.34, got ${band!.maxY}`);
+    assert.ok(Math.abs(band!.maxY - 2.55) < 0.1, `expected maxY near 2.55, got ${band!.maxY}`);
   });
 });

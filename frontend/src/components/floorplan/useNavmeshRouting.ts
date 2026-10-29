@@ -5,7 +5,7 @@ import {
 } from "@/lib/navmesh-worker-client";
 import {
   buildStoreyNavmeshesIncremental,
-  storeysAffectedByExclusionChange,
+  dirtyStoreysForNavmeshUpdate,
   type StoreyNavmesh,
 } from "@/lib/navmesh";
 import {
@@ -92,18 +92,13 @@ export function useNavmeshRouting({
     }
 
     const prev = navmeshCacheRef.current;
-    const baseChanged =
-      !prev || prev.footprints !== footprintsDocument || prev.graph !== connectivityGraph;
-    const dirty: ReadonlySet<string> | "all" = baseChanged
-      ? "all"
-      : storeysAffectedByExclusionChange(
-          footprintsDocument,
-          connectivityGraph,
-          prev.excludedNodes,
-          excludedNodeIds,
-          prev.excludedEdges,
-          excludedEdgeIds,
-        );
+    const dirty: ReadonlySet<string> | "all" = dirtyStoreysForNavmeshUpdate(
+      footprintsDocument,
+      connectivityGraph,
+      prev,
+      excludedNodeIds,
+      excludedEdgeIds,
+    );
     const remember = (meshes: StoreyNavmesh[]) => {
       navmeshCacheRef.current = {
         footprints: footprintsDocument,

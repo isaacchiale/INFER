@@ -106,6 +106,11 @@ function spacePathD(exterior: Point2[], holes?: Point2[][]): string {
   return d;
 }
 
+/** Space clip / outline — IFC holes only. Walls are erased inside the clip, not evenodd-holed. */
+function regionSpacePathD(region: NavmeshRegion): string {
+  return spacePathD(region.polygon, region.holes);
+}
+
 /** Desk + sibling solids (screens) + holes, evenodd so the chair well stays empty. */
 function furniturePathD(item: FurnitureFootprint): string {
   let d = spacePathD(item.polygon, item.holes);
@@ -802,7 +807,14 @@ function FloorplanSvgLayersImpl({
                   }
                 >
                   {storeyNavmesh?.regions.map((r: NavmeshRegion) => (
-                    <path key={r.spaceId} d={spacePathD(r.polygon, r.holes)} fillRule="evenodd" fill="white" />
+                    <g key={r.spaceId}>
+                      {/* White space, then black wall erase — walls outside the
+                          room stay transparent (evenodd holes would fill them). */}
+                      <path d={regionSpacePathD(r)} fillRule="evenodd" fill="white" />
+                      {(r.wallCutouts ?? []).map((wall, i) => (
+                        <path key={i} d={polygonPathD(wall)} fill="black" />
+                      ))}
+                    </g>
                   ))}
                   {evacuationHeatTexture?.clipHalos.map((h, i) => (
                     <circle key={`halo:${i}`} cx={h.x} cy={h.y} r={h.r} fill="white" />
@@ -847,32 +859,58 @@ function FloorplanSvgLayersImpl({
                   ? `${r.name || r.spaceId} — ${distance.toFixed(1)} m to nearest exit`
                   : `${r.name || r.spaceId} — click to select · double-click to block`;
             const b = polygonBounds(r.polygon);
-            const slashId = `${heatClipId}-slash-${r.spaceId.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+            const safeId = r.spaceId.replace(/[^A-Za-z0-9_-]/g, "_");
+            const slashId = `${heatClipId}-slash-${safeId}`;
+            const clipId = `${heatClipId}-clip-${safeId}`;
+            const fill =
+              blocked
+                ? PORTAL_COLORS.blocked
+                : isUnreachable && distanceHeatTexture
+                  ? evacuationHeatColor(1)
+                  : evacuationHeatTexture || distanceHeatTexture
+                    ? "transparent"
+                    : "rgba(148,163,184,0.35)";
             return (
               <g key={r.spaceId}>
+                {/* Clip wash to the space, then paint canvas over wall solids
+                    inside the clip — only space∩wall disappears; wall outside
+                    the room is never drawn. */}
+                <defs>
+                  <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
+                    <path d={regionSpacePathD(r)} fillRule="evenodd" />
+                  </clipPath>
+                </defs>
+                <g clipPath={`url(#${clipId})`}>
+                  <path
+                    d={polygonPathD(r.polygon)}
+                    fill={fill}
+                    fillOpacity={blocked ? 0.1 : isUnreachable && distanceHeatTexture ? 0.82 : undefined}
+                    stroke="none"
+                  >
+                    <title>{title}</title>
+                  </path>
+                  {(r.wallCutouts ?? []).map((wall, i) => (
+                    <path
+                      key={i}
+                      d={polygonPathD(wall)}
+                      fill={palette.canvasBg}
+                      stroke="none"
+                      className="pointer-events-none"
+                    />
+                  ))}
+                </g>
                 <path
-                  d={spacePathD(r.polygon, r.holes)}
-                  fill={
-                    blocked
-                      ? PORTAL_COLORS.blocked
-                      : isUnreachable && distanceHeatTexture
-                        ? evacuationHeatColor(1)
-                        : evacuationHeatTexture || distanceHeatTexture
-                          ? "transparent"
-                          : "rgba(148,163,184,0.35)"
-                  }
-                  fillOpacity={blocked ? 0.1 : isUnreachable && distanceHeatTexture ? 0.82 : undefined}
-                  fillRule="evenodd"
+                  d={polygonPathD(r.polygon)}
+                  fill="none"
                   stroke={blocked ? "#0f172a" : isUnreachable ? "var(--hazard)" : "#64748b"}
                   strokeWidth={roomStroke}
                   strokeDasharray={isUnreachable && !blocked ? `${roomStroke * 3} ${roomStroke * 2}` : undefined}
-                >
-                  <title>{title}</title>
-                </path>
+                  className="pointer-events-none"
+                />
                 {blocked ? (
                   <>
                     <clipPath id={slashId}>
-                      <path d={spacePathD(r.polygon, r.holes)} fillRule="evenodd" />
+                      <path d={regionSpacePathD(r)} fillRule="evenodd" />
                     </clipPath>
                     <line
                       x1={b.minX}

@@ -692,12 +692,42 @@ def _dedupe_occupancy_solids(
     return kept
 
 
-def _placement_xy(element) -> tuple[float, float] | None:
+def _unit_scale(ifc) -> float:
+    """Project length unit as a multiplier into metres. Millimetre files are 0.001."""
+    return float(ifcopenshell.util.unit.calculate_unit_scale(ifc) or 1.0)
+
+
+def _file_length_m(value, unit_scale: float, default_m: float) -> float:
+    """Convert an IFC length attribute into metres.
+
+    Missing or non-positive values keep `default_m`, which is already metres
+    (the 1×1 m stand-in box, a 0.9 m door). Authored OverallWidth/Depth are
+    in file units and must be scaled, or a millimetre file draws a 900 m door.
+    """
+    if not value:
+        return default_m
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default_m
+    if number <= 0:
+        return default_m
+    return number * unit_scale
+
+
+def _placement_xy(element, unit_scale: float = 1.0) -> tuple[float, float] | None:
+    """Placement origin in metres.
+
+    `get_local_placement` returns file units. The mesh path scales that
+    translation before applying it; this fallback has to do the same, or a
+    millimetre site coordinate (~26e6) is drawn as metres and the plan
+    camera frames the wrong box.
+    """
     if getattr(element, "ObjectPlacement", None) is None:
         return None
     try:
         matrix = ifcopenshell.util.placement.get_local_placement(element.ObjectPlacement)
-        return float(matrix[0][3]), float(matrix[1][3])
+        return float(matrix[0][3]) * unit_scale, float(matrix[1][3]) * unit_scale
     except Exception:  # noqa: BLE001
         logger.debug("no placement xy for %s", getattr(element, "GlobalId", "?"), exc_info=True)
         return None
@@ -705,6 +735,7 @@ def _placement_xy(element) -> tuple[float, float] | None:
 
 def _placement_axes_xy(
     element,
+    unit_scale: float = 1.0,
 ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None:
     """
     World origin + unit local-X / local-Y projected to XY.
@@ -718,7 +749,7 @@ def _placement_axes_xy(
     except Exception:  # noqa: BLE001
         logger.debug("no placement axes for %s", getattr(element, "GlobalId", "?"), exc_info=True)
         return None
-    ox, oy = float(matrix[0][3]), float(matrix[1][3])
+    ox, oy = float(matrix[0][3]) * unit_scale, float(matrix[1][3]) * unit_scale
     lx = (float(matrix[0][0]), float(matrix[1][0]))
     ly = (float(matrix[0][1]), float(matrix[1][1]))
     llx = math.hypot(lx[0], lx[1])
@@ -820,15 +851,17 @@ def _orientation_from_hull(
     return Point2D(x=cx, y=cy), poly, Point2D(x=nx, y=ny), segment
 
 
-def _orientation_from_placement(door) -> tuple[Point2D, list[Point2D], Point2D, list[Point2D]] | None:
-    axes = _placement_axes_xy(door)
+def _orientation_from_placement(
+    door, unit_scale: float = 1.0
+) -> tuple[Point2D, list[Point2D], Point2D, list[Point2D]] | None:
+    axes = _placement_axes_xy(door, unit_scale)
     if axes is None:
         return None
     (ox, oy), lx, ly = axes
     width = getattr(door, "OverallWidth", None)
     depth = getattr(door, "OverallDepth", None)
-    w = float(width) if width else 0.9
-    d = float(depth) if depth else 0.12
+    w = _file_length_m(width, unit_scale, 0.9)
+    d = _file_length_m(depth, unit_scale, 0.12)
     # Thinner Overall* axis is through-wall; prefer local Y when equal-ish.
     if d <= w:
         along, through = lx, ly
@@ -877,6 +910,7 @@ def _door_operation_type(door) -> str | None:
 
 
 def _door_portal(index: dict[str, _MeshData], ifc, door) -> DoorPortal:
+    unit_scale = _unit_scale(ifc)
     gid = _gid(door)
     storey = _storey_gid(ifc, door)
     name = _name(door)
@@ -885,7 +919,7 @@ def _door_portal(index: dict[str, _MeshData], ifc, door) -> DoorPortal:
     xy = _mesh_xy_points(index, door)
     oriented = _orientation_from_hull(xy) if xy else None
     if oriented is None:
-        oriented = _orientation_from_placement(door)
+        oriented = _orientation_from_placement(door, unit_scale)
 
     if oriented is not None:
         point, polygon, normal, segment = oriented
@@ -917,7 +951,7 @@ def _door_portal(index: dict[str, _MeshData], ifc, door) -> DoorPortal:
             method="ifc_mesh_xy_centroid",
         )
 
-    origin = _placement_xy(door)
+    origin = _placement_xy(door, unit_scale)
     if origin is not None:
         return DoorPortal(
             global_id=gid,
@@ -940,15 +974,17 @@ def _door_portal(index: dict[str, _MeshData], ifc, door) -> DoorPortal:
     )
 
 
-def _bbox_polygon_from_placement(element) -> list[tuple[float, float]] | None:
-    origin = _placement_xy(element)
+def _bbox_polygon_from_placement(
+    element, unit_scale: float = 1.0
+) -> list[tuple[float, float]] | None:
+    origin = _placement_xy(element, unit_scale)
     if origin is None:
         return None
     ox, oy = origin
     width = getattr(element, "OverallWidth", None)
     depth = getattr(element, "OverallDepth", None)
-    w = float(width) if width else 1.0
-    d = float(depth) if depth else 1.0
+    w = _file_length_m(width, unit_scale, 1.0)
+    d = _file_length_m(depth, unit_scale, 1.0)
     hx, hy = w / 2.0, d / 2.0
     return [
         (ox - hx, oy - hy),
@@ -966,6 +1002,7 @@ def _space_footprint(index: dict[str, _MeshData], ifc, space) -> SpaceFootprint:
     gid = _gid(space)
     storey = _storey_gid(ifc, space)
     name = _name(space)
+    unit_scale = _unit_scale(ifc)
 
     verts, faces = _mesh_verts_faces(index, space)
     if verts and faces:
@@ -996,7 +1033,7 @@ def _space_footprint(index: dict[str, _MeshData], ifc, space) -> SpaceFootprint:
                 method="ifc_mesh_xy_hull",
             )
 
-    bbox = _bbox_polygon_from_placement(space)
+    bbox = _bbox_polygon_from_placement(space, unit_scale)
     if bbox is not None:
         return SpaceFootprint(
             global_id=gid,
@@ -1077,6 +1114,7 @@ def _opening_extent(
 def _opening_portal(
     index: dict[str, _MeshData], ifc, opening, host_by_opening: dict, fills_by_opening: dict
 ) -> OpeningPortal:
+    unit_scale = _unit_scale(ifc)
     host = host_by_opening.get(opening)
     door_gid, window_gid = fills_by_opening.get(opening, (None, None))
     polygon, sill_z, head_z = _opening_extent(index, opening)
@@ -1106,7 +1144,7 @@ def _opening_portal(
             method="ifc_mesh_xy_centroid",
         )
 
-    origin = _placement_xy(opening)
+    origin = _placement_xy(opening, unit_scale)
     if origin is not None:
         return OpeningPortal(
             **common,
@@ -2136,6 +2174,7 @@ def _hull_or_bbox_footprint(
     min_area: float | None = None,
     require_dimensions: bool = False,
     allow_hull: bool = True,
+    unit_scale: float = 1.0,
 ) -> _FootprintT | None:
     """Shared hull -> placement-bbox -> incomplete waterfall behind
     walls/stairs/furniture footprints (they differ only in how `xy` and
@@ -2194,13 +2233,13 @@ def _hull_or_bbox_footprint(
         if size is None:
             bbox = None
         else:
-            origin = _placement_xy(bbox_element)
+            origin = _placement_xy(bbox_element, unit_scale)
             if origin is None:
                 bbox = None
             else:
                 ox, oy = origin
                 w, d = size
-                hx, hy = w / 2.0, d / 2.0
+                hx, hy = (w * unit_scale) / 2.0, (d * unit_scale) / 2.0
                 bbox = [
                     (ox - hx, oy - hy),
                     (ox + hx, oy - hy),
@@ -2208,7 +2247,7 @@ def _hull_or_bbox_footprint(
                     (ox - hx, oy + hy),
                 ]
     else:
-        bbox = _bbox_polygon_from_placement(bbox_element)
+        bbox = _bbox_polygon_from_placement(bbox_element, unit_scale)
     if bbox is not None:
         return model_cls(
             global_id=gid,
@@ -2248,6 +2287,7 @@ def _stair_footprint(index: dict[str, _MeshData], ifc, stair, aggregated_parts: 
         _stair_xy_points(index, stair, aggregated_parts),
         stair,
         StairFootprint,
+        unit_scale=_unit_scale(ifc),
     )
     poly = [(p.x, p.y) for p in base.polygon]
     walk_path, walk_method = _stair_walk_path(
@@ -2276,6 +2316,7 @@ def _wall_footprint(index: dict[str, _MeshData], ifc, wall) -> WallFootprint:
         _unique_xy(_mesh_xy_points(index, wall)),
         wall,
         WallFootprint,
+        unit_scale=_unit_scale(ifc),
     )
 
 
@@ -2616,6 +2657,7 @@ def _furniture_footprint(
         min_area=min_area,
         require_dimensions=require_dimensions,
         allow_hull=allow_hull,
+        unit_scale=_unit_scale(ifc),
     )
 
 

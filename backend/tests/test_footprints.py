@@ -187,6 +187,53 @@ def test_footprints_placement_bbox_happy_path(tmp_path):
     assert door_fp.point.y == pytest.approx(3.0)
 
 
+def test_footprints_placement_bbox_converts_millimetres(tmp_path):
+    """A meshless element in a millimetre file still lands in metres.
+
+    get_local_placement returns file units. Leaving them unscaled puts a
+    site coordinate of ~26e6 mm onto the plan as 26 million metres.
+    """
+    ifc_path = tmp_path / "placed-mm.ifc"
+    f = ifcopenshell.file(schema="IFC4")
+    project = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcProject", name="T")
+    ifcopenshell.api.run("unit.assign_unit", f, length={"is_metric": True, "raw": "MILLIMETERS"})
+    ifcopenshell.api.run("context.add_context", f, context_type="Model")
+    site = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcSite", name="S")
+    building = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcBuilding", name="B")
+    storey = ifcopenshell.api.run(
+        "root.create_entity", f, ifc_class="IfcBuildingStorey", name="L1"
+    )
+    ifcopenshell.api.run("aggregate.assign_object", f, relating_object=project, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", f, relating_object=site, products=[building])
+    ifcopenshell.api.run(
+        "aggregate.assign_object", f, relating_object=building, products=[storey]
+    )
+
+    wall = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcWall", name="CW-003")
+    ifcopenshell.api.run(
+        "spatial.assign_container", f, relating_structure=storey, products=[wall]
+    )
+    ifcopenshell.api.run(
+        "geometry.edit_object_placement",
+        f,
+        product=wall,
+        matrix=[[1, 0, 0, 26255.387], [0, 1, 0, 29788.573], [0, 0, 1, 152.65], [0, 0, 0, 1]],
+        is_si=True,
+    )
+    f.write(str(ifc_path))
+
+    doc = footprints_service.build_footprints("test-mm", str(ifc_path))
+    assert len(doc.walls) == 1
+    wall_fp = doc.walls[0]
+    assert wall_fp.method == "ifc_placement_bbox"
+    xs = [p.x for p in wall_fp.polygon]
+    ys = [p.y for p in wall_fp.polygon]
+    assert min(xs) == pytest.approx(26254.887)
+    assert max(xs) == pytest.approx(26255.887)
+    assert min(ys) == pytest.approx(29788.073)
+    assert max(ys) == pytest.approx(29789.073)
+
+
 def test_footprints_furniture_placement_bbox_and_tiny_items_dropped(tmp_path, monkeypatch):
     """IfcFurnishingElement/IfcFurniture keep a mesh occupancy path, but the
     placement-bbox fallback requires real OverallWidth+OverallDepth (no

@@ -14,6 +14,59 @@ async function readError(response: Response): Promise<string> {
   return text || `Request failed (${response.status})`;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+type BuildStatusPayload = {
+  status: "running" | "done" | "error" | "idle";
+  error?: string | null;
+};
+
+/**
+ * Large models (e.g. LOWZONE geometry heal) can take many minutes. A silent
+ * sync POST dies in the browser as "Failed to fetch". Callers POST with
+ * background=true (202), then we poll status until done and only then GET
+ * the derived JSON (footprints can be ~20MB — don't re-download every tick).
+ */
+async function pollUntilDerivedReady<T>(args: {
+  label: string;
+  get?: () => Promise<Response>;
+  getStatus: () => Promise<Response>;
+  intervalMs?: number;
+  timeoutMs?: number;
+  onWait?: (elapsedMs: number) => void;
+}): Promise<T> {
+  const intervalMs = args.intervalMs ?? 2000;
+  const timeoutMs = args.timeoutMs ?? 45 * 60 * 1000;
+  const started = Date.now();
+
+  while (Date.now() - started < timeoutMs) {
+    const statusRes = await args.getStatus();
+    if (statusRes.ok) {
+      const st = (await statusRes.json()) as BuildStatusPayload;
+      if (st.status === "error") {
+        throw new Error(st.error?.trim() || `${args.label} failed`);
+      }
+      if (st.status === "done") {
+        if (!args.get) return undefined as T;
+        const ready = await args.get();
+        if (!ready.ok) throw new Error(await readError(ready));
+        return (await ready.json()) as T;
+      }
+    }
+
+    args.onWait?.(Date.now() - started);
+    await sleep(intervalMs);
+  }
+
+  throw new Error(
+    `${args.label} timed out after ${Math.round(timeoutMs / 60000)} minutes`,
+  );
+}
+
 export interface ModelMetadata {
   model_id: string;
   original_filename: string;
@@ -21,6 +74,7 @@ export interface ModelMetadata {
   created_at: string;
   extract_status: "none" | "ready" | "failed";
   source_format: "ifc" | "indoorgml";
+  content_sha256?: string | null;
 }
 
 export interface EntitiesExtract {
@@ -43,14 +97,59 @@ export async function uploadModel(file: File): Promise<ModelMetadata> {
   return (await response.json()) as ModelMetadata;
 }
 
+/** Complete, deduped models ready to open without re-ingest. */
+export async function listCachedModels(): Promise<ModelMetadata[]> {
+  const response = await fetch(`${apiBase}/models`);
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as ModelMetadata[];
+}
+
+export async function deleteCachedModel(modelId: string): Promise<void> {
+  const response = await fetch(`${apiBase}/models/${modelId}`, { method: "DELETE" });
+  if (!response.ok) throw new Error(await readError(response));
+}
+
+export async function getModelSource(
+  modelId: string,
+  filename: string,
+): Promise<{ name: string; buffer: Uint8Array }> {
+  const response = await fetch(`${apiBase}/models/${modelId}/source`);
+  if (!response.ok) throw new Error(await readError(response));
+  const buffer = new Uint8Array(await response.arrayBuffer());
+  return { name: filename, buffer };
+}
+
 export async function extractModel(modelId: string): Promise<EntitiesExtract> {
   const response = await fetch(`${apiBase}/models/${modelId}/extract`, { method: "POST" });
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as EntitiesExtract;
 }
 
+const noStore: RequestInit = { cache: "no-store" };
+
+/** Re-run extract, footprints, and the geometry graph from the cached IFC. */
+export async function rebuildCachedModel(
+  modelId: string,
+  opts?: { onWait?: (elapsedMs: number) => void },
+): Promise<void> {
+  const response = await fetch(`${apiBase}/models/${modelId}/rebuild?background=true`, {
+    method: "POST",
+    cache: "no-store",
+  });
+  if (response.status === 202) {
+    await pollUntilDerivedReady<void>({
+      label: "Re-extract",
+      getStatus: () =>
+        fetch(`${apiBase}/models/${modelId}/rebuild/build-status`, noStore),
+      onWait: opts?.onWait,
+    });
+    return;
+  }
+  if (!response.ok) throw new Error(await readError(response));
+}
+
 export async function getModelEntities(modelId: string): Promise<EntitiesExtract> {
-  const response = await fetch(`${apiBase}/models/${modelId}/entities`);
+  const response = await fetch(`${apiBase}/models/${modelId}/entities`, noStore);
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as EntitiesExtract;
 }
@@ -58,11 +157,26 @@ export async function getModelEntities(modelId: string): Promise<EntitiesExtract
 export async function buildModelGraph(
   modelId: string,
   variant: "ifc" | "geometry" | "topologic" = "ifc",
+  opts?: { onWait?: (elapsedMs: number) => void },
 ): Promise<ConnectivityGraph> {
-  const q = new URLSearchParams({ variant });
+  const q = new URLSearchParams({ variant, background: "true" });
   const response = await fetch(`${apiBase}/models/${modelId}/graph?${q}`, {
     method: "POST",
   });
+  if (response.status === 202) {
+    return pollUntilDerivedReady<ConnectivityGraph>({
+      label: `Graph build (${variant})`,
+      get: () =>
+        fetch(
+          `${apiBase}/models/${modelId}/graph?${new URLSearchParams({ variant })}`,
+        ),
+      getStatus: () =>
+        fetch(
+          `${apiBase}/models/${modelId}/graph/build-status?${new URLSearchParams({ variant })}`,
+        ),
+      onWait: opts?.onWait,
+    });
+  }
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as ConnectivityGraph;
 }
@@ -87,7 +201,7 @@ export async function getModelGraph(
   variant: "ifc" | "geometry" | "topologic" = "ifc",
 ): Promise<ConnectivityGraph> {
   const q = new URLSearchParams({ variant });
-  const response = await fetch(`${apiBase}/models/${modelId}/graph?${q}`);
+  const response = await fetch(`${apiBase}/models/${modelId}/graph?${q}`, noStore);
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as ConnectivityGraph;
 }
@@ -112,14 +226,28 @@ export async function computeModelRoute(
   return (await response.json()) as RouteResult;
 }
 
-export async function buildModelFootprints(modelId: string): Promise<FootprintsDocument> {
-  const response = await fetch(`${apiBase}/models/${modelId}/footprints`, { method: "POST" });
+export async function buildModelFootprints(
+  modelId: string,
+  opts?: { onWait?: (elapsedMs: number) => void },
+): Promise<FootprintsDocument> {
+  const q = new URLSearchParams({ background: "true" });
+  const response = await fetch(`${apiBase}/models/${modelId}/footprints?${q}`, {
+    method: "POST",
+  });
+  if (response.status === 202) {
+    return pollUntilDerivedReady<FootprintsDocument>({
+      label: "Footprints build",
+      get: () => fetch(`${apiBase}/models/${modelId}/footprints`),
+      getStatus: () => fetch(`${apiBase}/models/${modelId}/footprints/build-status`),
+      onWait: opts?.onWait,
+    });
+  }
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as FootprintsDocument;
 }
 
 export async function getModelFootprints(modelId: string): Promise<FootprintsDocument> {
-  const response = await fetch(`${apiBase}/models/${modelId}/footprints`);
+  const response = await fetch(`${apiBase}/models/${modelId}/footprints`, noStore);
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as FootprintsDocument;
 }

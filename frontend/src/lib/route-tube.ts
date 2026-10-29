@@ -13,6 +13,8 @@
  */
 
 import { continuousPolylineForStorey, pointInPolygon } from "@/lib/geometric-path";
+import { buildStoreyNavmesh, type StoreyNavmesh } from "@/lib/navmesh";
+import { buildStoreyGrid, findGridPath, type StoreyGrid } from "@/lib/storey-grid";
 import {
   elevationsForVerticalRemap,
   normalizeElevationsToMetres,
@@ -900,20 +902,91 @@ function clampTipToStair(
 function unrollVerticalEndStubs(
   walk: readonly WalkSample[],
   polygon?: readonly PlanXY[] | null,
-): WalkSample[] {
-  if (walk.length < 4) return walk.map((p) => ({ ...p }));
+): { walk: WalkSample[]; lowOverhang: number; highTread: WalkSample | null } {
+  if (walk.length < 4) {
+    return { walk: walk.map((p) => ({ ...p })), lowOverhang: 0, highTread: null };
+  }
   const asc = walk[0]!.z <= walk[walk.length - 1]!.z;
   const seq = (asc ? walk : [...walk].reverse()).map((p) => ({ ...p }));
-  replaceVerticalStub(seq, "low", polygon);
-  replaceVerticalStub(seq, "high", polygon);
-  return asc ? seq : seq.reverse();
+  const low = replaceVerticalStub(seq, "low", polygon);
+  const high = replaceVerticalStub(seq, "high", polygon);
+  return {
+    walk: asc ? seq : seq.reverse(),
+    lowOverhang: low.lowOverhang,
+    highTread: high.highTread,
+  };
 }
 
+/**
+ * Continue the high tip, flat, until it sits as far past the last tread as
+ * the low tip sits past the first. A high-end unroll that already did that
+ * is left alone.
+ */
+function matchHighOverhang(
+  walk: readonly WalkSample[],
+  overhang: number,
+  highTread: WalkSample | null,
+): WalkSample[] {
+  if (!(overhang > 0.02) || walk.length < 2) return walk.map((p) => ({ ...p }));
+  const out = walk.map((p) => ({ ...p }));
+  const atStart = out[0]!.z >= out[out.length - 1]!.z;
+  const tip = atStart ? out[0]! : out[out.length - 1]!;
+  let already = 0;
+  let ux = 0;
+  let uy = 0;
+  if (highTread) {
+    const dx = tip.x - highTread.x;
+    const dy = tip.y - highTread.y;
+    already = Math.hypot(dx, dy);
+    if (already > 1e-6) {
+      ux = dx / already;
+      uy = dy / already;
+    }
+  }
+  const extra = overhang - already;
+  if (extra <= 0.02) return out;
+  if (already <= 1e-6) {
+    let prev: WalkSample | null = null;
+    if (atStart) {
+      for (let i = 1; i < out.length; i++) {
+        if (Math.hypot(out[i]!.x - tip.x, out[i]!.y - tip.y) > 0.05) {
+          prev = out[i]!;
+          break;
+        }
+      }
+    } else {
+      for (let i = out.length - 2; i >= 0; i--) {
+        if (Math.hypot(out[i]!.x - tip.x, out[i]!.y - tip.y) > 0.05) {
+          prev = out[i]!;
+          break;
+        }
+      }
+    }
+    if (!prev) return out;
+    const dx = tip.x - prev.x;
+    const dy = tip.y - prev.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) return out;
+    ux = dx / len;
+    uy = dy / len;
+  }
+  const ext: WalkSample = {
+    x: tip.x + ux * extra,
+    y: tip.y + uy * extra,
+    z: tip.z,
+  };
+  if (atStart) out.unshift(ext);
+  else out.push(ext);
+  return out;
+}
+
+/** How far a replaced tip sits beyond its tread, and that tread on the high end. */
 function replaceVerticalStub(
   seq: WalkSample[],
   end: "low" | "high",
   polygon?: readonly PlanXY[] | null,
-): void {
+): { lowOverhang: number; highTread: WalkSample | null } {
+  const none = { lowOverhang: 0, highTread: null as WalkSample | null };
   const forward = end === "low";
   const last = seq.length - 1;
   let anchor = forward ? 0 : last;
@@ -921,35 +994,44 @@ function replaceVerticalStub(
   let rise = 0;
   while (true) {
     const nxt = anchor + step;
-    if (nxt < 0 || nxt >= seq.length) return;
+    if (nxt < 0 || nxt >= seq.length) return none;
     if (!isVerticalStubStep(seq[anchor]!, seq[nxt]!)) break;
     rise += Math.abs(seq[nxt]!.z - seq[anchor]!.z);
     anchor = nxt;
   }
-  if (anchor === (forward ? 0 : last) || rise < VERTICAL_STUB_MIN_RISE_M) return;
+  if (anchor === (forward ? 0 : last) || rise < VERTICAL_STUB_MIN_RISE_M) return none;
 
   // The sample right next to the column is often a short transition.
   // Prefer the first real tread pitch along the flight.
   const slope = flightSlope(seq, anchor, forward ? 1 : -1);
-  if (!slope) return;
+  if (!slope) return none;
 
   const targetZ = forward ? seq[0]!.z : seq[last]!.z;
   const { from, fromIdx, to } = slope;
   const t = (targetZ - from.z) / (to.z - from.z);
-  if (!Number.isFinite(t)) return;
+  if (!Number.isFinite(t)) return none;
   const raw: WalkSample = {
     x: from.x + t * (to.x - from.x),
     y: from.y + t * (to.y - from.y),
     z: targetZ,
   };
   const tip = clampTipToStair(from, raw, polygon);
-  if (Math.hypot(tip.x - from.x, tip.y - from.y, tip.z - from.z) < 0.02) return;
+  if (Math.hypot(tip.x - from.x, tip.y - from.y, tip.z - from.z) < 0.02) return none;
 
+  // `from` is often still on the vertical column. The tread is the first
+  // sample that has actually moved in plan.
+  const column = forward ? seq[0]! : seq[last]!;
+  const fromOnColumn = Math.hypot(from.x - column.x, from.y - column.y) < 0.08;
+  const tread = fromOnColumn ? to : from;
+  const beyondTread = Math.hypot(tip.x - tread.x, tip.y - tread.y);
+  const treadPt = { x: tread.x, y: tread.y, z: tread.z };
   if (forward) {
     seq.splice(0, fromIdx, tip);
   } else {
     seq.splice(fromIdx + 1, seq.length - fromIdx - 1, tip);
   }
+  if (end === "low") return { lowOverhang: beyondTread, highTread: null };
+  return { lowOverhang: 0, highTread: treadPt };
 }
 
 function flightSlope(
@@ -1009,6 +1091,145 @@ function straightenAuthoredWalk(walk: readonly WalkSample[]): WalkSample[] {
   });
 }
 
+/**
+ * How far the low tip sits in front of the stair outline.
+ * A walking line can start there with no vertical stub, so the stub measure
+ * alone misses it.
+ */
+function outsideLowOverhang(
+  walk: readonly WalkSample[],
+  polygon?: readonly PlanXY[] | null,
+): number {
+  if (!polygon || polygon.length < 3 || walk.length < 2) return 0;
+  const ring = polygon as { x: number; y: number }[];
+  const asc = walk[0]!.z <= walk[walk.length - 1]!.z;
+  const seq = asc ? walk : [...walk].reverse();
+  if (pointInPolygon(seq[0]!.x, seq[0]!.y, ring)) return 0;
+  let dist = 0;
+  for (let i = 1; i < seq.length; i++) {
+    const a = seq[i - 1]!;
+    const b = seq[i]!;
+    const step = Math.hypot(b.x - a.x, b.y - a.y);
+    if (pointInPolygon(b.x, b.y, ring)) {
+      let tHit = 1;
+      for (let e = 0; e < ring.length; e++) {
+        const t = segmentHitT(a, b, ring[e]!, ring[(e + 1) % ring.length]!);
+        if (t != null && t < tHit) tHit = t;
+      }
+      return dist + step * tHit;
+    }
+    dist += step;
+    if (dist > 1.5) return 0;
+  }
+  return 0;
+}
+
+/** Bottom overhang of the whole stair, not of one storey slice. */
+function stairBottomOverhang(
+  walkPath: readonly WalkSample[],
+  from: PlanXY,
+  to: PlanXY,
+  elevFrom: number,
+  elevTo: number,
+  polygon?: readonly PlanXY[] | null,
+  method?: string | null,
+): { stub: number; outside: number } {
+  const oriented = orientWalkPath(walkPath, from, to, elevFrom, elevTo);
+  const drawn = method === "ifc_walking_line" ? straightenAuthoredWalk(oriented) : oriented;
+  const unrolled = unrollVerticalEndStubs(drawn, polygon);
+  return {
+    stub: unrolled.lowOverhang,
+    outside: outsideLowOverhang(unrolled.walk, polygon),
+  };
+}
+
+/** Distance from `origin` to the outline along `toward`, or null if it misses. */
+function rayRingDistance(
+  origin: PlanXY,
+  toward: PlanXY,
+  ring: readonly { x: number; y: number }[],
+  reach: number,
+): number | null {
+  const p: WalkSample = { x: origin.x, y: origin.y, z: 0 };
+  const q: WalkSample = {
+    x: origin.x + toward.x * reach,
+    y: origin.y + toward.y * reach,
+    z: 0,
+  };
+  let best = Infinity;
+  for (let e = 0; e < ring.length; e++) {
+    const t = segmentHitT(p, q, ring[e]!, ring[(e + 1) % ring.length]!);
+    if (t != null && t > 1e-3 && t * reach < best) best = t * reach;
+  }
+  return Number.isFinite(best) ? best : null;
+}
+
+/**
+ * The bottom tip sits `outside` metres in front of the stair. Put the arrival
+ * tip the same distance past the far side. A tip already buried in the flight
+ * only needs the short gap closed; a long gap is a landing, not the last tread.
+ */
+function pushHighTipPastOutline(
+  walk: readonly WalkSample[],
+  outside: number,
+  polygon?: readonly PlanXY[] | null,
+): WalkSample[] {
+  if (!(outside > 0.02) || !polygon || polygon.length < 3 || walk.length < 2) {
+    return walk.map((p) => ({ ...p }));
+  }
+  const out = walk.map((p) => ({ ...p }));
+  const atStart = out[0]!.z >= out[out.length - 1]!.z;
+  const tip = atStart ? out[0]! : out[out.length - 1]!;
+  let prev: WalkSample | null = null;
+  if (atStart) {
+    for (let i = 1; i < out.length; i++) {
+      if (Math.hypot(out[i]!.x - tip.x, out[i]!.y - tip.y) > 0.05) {
+        prev = out[i]!;
+        break;
+      }
+    }
+  } else {
+    for (let i = out.length - 2; i >= 0; i--) {
+      if (Math.hypot(out[i]!.x - tip.x, out[i]!.y - tip.y) > 0.05) {
+        prev = out[i]!;
+        break;
+      }
+    }
+  }
+  if (!prev) return out;
+  const dx = tip.x - prev.x;
+  const dy = tip.y - prev.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return out;
+  const dir = { x: dx / len, y: dy / len };
+  const ring = polygon as { x: number; y: number }[];
+  const inside = pointInPolygon(tip.x, tip.y, ring);
+  let signed: number | null;
+  if (inside) {
+    const hit = rayRingDistance(tip, dir, ring, 3);
+    if (hit == null || hit > 1.2) return out;
+    signed = -hit;
+  } else {
+    const back = rayRingDistance(tip, { x: -dir.x, y: -dir.y }, ring, 3);
+    if (back != null) signed = back;
+    else if (
+      pointInPolygon(tip.x - dir.x * 0.05, tip.y - dir.y * 0.05, ring)
+    ) {
+      signed = 0;
+    } else return out;
+  }
+  const need = outside - signed;
+  if (need <= 0.02) return out;
+  const moved: WalkSample = {
+    x: tip.x + dir.x * need,
+    y: tip.y + dir.y * need,
+    z: tip.z,
+  };
+  if (atStart) out[0] = moved;
+  else out[out.length - 1] = moved;
+  return out;
+}
+
 export function walkPathSamplesForHop(args: {
   from: PlanXY;
   to: PlanXY;
@@ -1042,7 +1263,33 @@ export function walkPathSamplesForHop(args: {
       ? straightenAuthoredWalk(oriented)
       : oriented;
   const unrolled = unrollVerticalEndStubs(drawn, args.stairPolygon);
-  return pinWalkTipsToStoreys(unrolled, args.elevFrom, args.elevTo);
+  const pinned = pinWalkTipsToStoreys(unrolled.walk, args.elevFrom, args.elevTo);
+  // An upper slice starts inside the stair, so its own low tip has no
+  // overhang. Copy the bottom of the whole stair, and apply it only where
+  // this slice meets the next storey.
+  const stair = stairBottomOverhang(
+    args.walkPath,
+    args.from,
+    args.to,
+    args.elevFrom,
+    args.elevTo,
+    args.stairPolygon,
+    args.walkPathMethod,
+  );
+  const outside = Math.max(
+    stair.outside,
+    outsideLowOverhang(pinned, args.stairPolygon),
+  );
+  const lowZ = Math.min(...args.walkPath.map((p) => p.z));
+  const sliceLowZ = Math.min(...pinned.map((p) => p.z));
+  const includesBottom = Math.abs(sliceLowZ - lowZ) < 0.35;
+  const overhang = Math.max(
+    unrolled.lowOverhang,
+    outside,
+    includesBottom ? 0 : stair.stub,
+  );
+  const matched = matchHighOverhang(pinned, overhang, unrolled.highTread);
+  return pushHighTipPastOutline(matched, outside, args.stairPolygon);
 }
 
 function pushTubeSegment(
@@ -1354,11 +1601,46 @@ function appendFloorRunToStair(
 }
 
 /**
+ * Walk the landing between two flight tips the same way a floor route does:
+ * one A* on that storey's grid. A straight join cuts through walls.
+ * Returns null when there is no grid path, so the caller keeps the chord.
+ */
+const landingGrids = new WeakMap<
+  FootprintsDocument,
+  Map<string, { graph: ConnectivityGraph; mesh: StoreyNavmesh; grid: StoreyGrid }>
+>();
+
+function landingAStar(
+  footprints: FootprintsDocument,
+  graph: ConnectivityGraph,
+  storeyId: string,
+  from: PlanXY,
+  to: PlanXY,
+): PlanXY[] | null {
+  let byStorey = landingGrids.get(footprints);
+  if (!byStorey) {
+    byStorey = new Map();
+    landingGrids.set(footprints, byStorey);
+  }
+  let packed = byStorey.get(storeyId);
+  if (!packed || packed.graph !== graph) {
+    const mesh = buildStoreyNavmesh(footprints, graph, storeyId);
+    if (!mesh.regions.length) return null;
+    packed = { graph, mesh, grid: buildStoreyGrid(mesh, footprints) };
+    byStorey.set(storeyId, packed);
+  }
+  const path = findGridPath(packed.grid, packed.mesh, from, to);
+  if (!path.found || path.points.length < 2) return null;
+  return path.points;
+}
+
+/**
  * Build route tubes for a multi-storey navmesh path.
  *
  * Floor runs (blue) and stair/lift climbs (red) are separate segments that
  * meet at the walk-path tips — so you can see exactly where the shaft starts
- * and ends between storeys. Intermediate landing centroids are not junctions.
+ * and ends between storeys. Between two flights the landing is an A* walk
+ * on that floor, not a straight chord.
  *
  * Callers should not also lift the consumed floor segments on their own.
  */
@@ -1370,8 +1652,10 @@ export function appendVerticalTubeSplices(args: {
   metres: Array<{ global_id: string; elevation: number }>;
   liftOpts: LiftPlanOptions;
   verticalLinkIds?: readonly string[] | null;
+  /** Used to walk the landing between two flights. Without it the join stays a chord. */
+  graph?: ConnectivityGraph | null;
 }): RouteTubeSegment[] {
-  const { segments, footprints, metres, liftOpts, verticalLinkIds } = args;
+  const { segments, footprints, metres, liftOpts, verticalLinkIds, graph } = args;
   if (segments.length < 1) return [];
 
   const verticals = (verticalLinkIds ?? []).filter(
@@ -1503,7 +1787,30 @@ export function appendVerticalTubeSplices(args: {
     const shaft: WalkSample[] = [];
     for (const p of hop.walk) appendSample(shaft, p);
     for (let k = i + 1; k < j; k++) {
-      for (const p of hops[k]!.walk!) appendSample(shaft, p);
+      const prev = hops[k - 1]!;
+      const next = hops[k]!;
+      const prevTip = prev.walk?.[prev.walk.length - 1];
+      const nextTip = next.walk?.[0];
+      if (
+        graph &&
+        prev.kind === "stair" &&
+        next.kind === "stair" &&
+        prevTip &&
+        nextTip
+      ) {
+        const walked = landingAStar(
+          footprints,
+          graph,
+          segments[next.segFrom]!.storeyId,
+          prevTip,
+          nextTip,
+        );
+        if (walked) {
+          const z = next.elevFrom;
+          for (const p of walked) appendSample(shaft, { x: p.x, y: p.y, z });
+        }
+      }
+      for (const p of next.walk!) appendSample(shaft, p);
     }
     if (shaft.length < 2) {
       i = j;
@@ -1617,13 +1924,14 @@ export function buildRouteTubePolylines(
   const verticalLinkIds = route.node_ids.filter(
     (id) => id.startsWith("stair:") || id.startsWith("lift:"),
   );
-  const withSplices = appendVerticalTubeSplices({
-    segments,
-    footprints,
-    metres,
-    liftOpts,
-    verticalLinkIds,
-  });
+    const withSplices = appendVerticalTubeSplices({
+      segments,
+      footprints,
+      metres,
+      liftOpts,
+      verticalLinkIds,
+      graph,
+    });
 
   return withSplices.length ? withSplices : null;
 }
@@ -1640,6 +1948,8 @@ export function buildNavmeshRouteTubePolylines(args: {
   footprints: FootprintsDocument | null;
   modelBounds?: ThreeAabb | null;
   coordInverse?: Mat4Elements | null;
+  /** Landing between flights is an A* walk on this graph. */
+  graph?: ConnectivityGraph | null;
 }): RouteTubeSegment[] | null {
   const {
     segments,
@@ -1649,6 +1959,7 @@ export function buildNavmeshRouteTubePolylines(args: {
     footprints,
     modelBounds,
     coordInverse,
+    graph,
   } = args;
   if (!footprints || !modelBounds) return null;
 
@@ -1674,6 +1985,7 @@ export function buildNavmeshRouteTubePolylines(args: {
       metres,
       liftOpts,
       verticalLinkIds: graphNodeIds ?? null,
+      graph,
     });
     return withSplices.length ? withSplices : null;
   }
