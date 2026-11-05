@@ -22,6 +22,8 @@ export type CytoscapeRuntime = {
     focusedId?: string | null,
   ) => void;
   setTheme: (theme: "light" | "dark") => void;
+  /** Soft-remove / restore without rebuilding the graph. */
+  setExcluded: (nodeIds: ReadonlySet<string>, edgeIds: ReadonlySet<string>) => void;
   /** Soft-remove / restore edges without rebuilding node positions. */
   setExcludedEdges: (edgeIds: ReadonlySet<string>) => void;
   resize: () => void;
@@ -553,6 +555,11 @@ export async function createCytoscapeRuntime(
   /** Marching dash offset for on-path edges (floorplan-style flow cue). */
   const PATH_DASH_PERIOD = 18;
   let pathDashOffset = 0;
+  /** When no route is drawn, selection only touches the ids that changed. */
+  let selectionIsLocal = true;
+  let paintedSelected = new Set<string>();
+  let paintedSelectedEdges = new Set<string>();
+  let paintedFocused: string | null = null;
   let pathAnimRaf = 0;
   const prefersReducedMotion =
     typeof window !== "undefined" &&
@@ -817,6 +824,46 @@ export async function createCytoscapeRuntime(
       selectedEdgeIds = [],
       focusedId = null,
     ) {
+      const hasPath = pathNodeIds.length > 0 || pathEdgeIds.length > 0;
+      if (!hasPath && selectionIsLocal) {
+        const selected = new Set(selectedNodeIds);
+        const selectedEdges = new Set(selectedEdgeIds);
+        const focus = focusedId ?? null;
+        cy.batch(() => {
+          for (const id of paintedSelected) {
+            if (selected.has(id)) continue;
+            const el = cy.getElementById(id);
+            if (el.nonempty()) el.data("selected", 0);
+          }
+          for (const id of selected) {
+            const el = cy.getElementById(id);
+            if (el.nonempty()) el.data("selected", 1);
+          }
+          for (const id of paintedSelectedEdges) {
+            if (selectedEdges.has(id)) continue;
+            const el = cy.getElementById(id);
+            if (el.nonempty()) el.data("selected", 0);
+          }
+          for (const id of selectedEdges) {
+            const el = cy.getElementById(id);
+            if (el.nonempty()) el.data("selected", 1);
+          }
+          if (paintedFocused && paintedFocused !== focus) {
+            const prev = cy.getElementById(paintedFocused);
+            if (prev.nonempty()) prev.data("focused", 0);
+          }
+          if (focus) {
+            const next = cy.getElementById(focus);
+            if (next.nonempty()) next.data("focused", 1);
+          }
+        });
+        paintedSelected = selected;
+        paintedSelectedEdges = selectedEdges;
+        paintedFocused = focus;
+        stopPathAnim();
+        return;
+      }
+      selectionIsLocal = !hasPath;
       const pathNodes = new Set(pathNodeIds);
       const selected = new Set(selectedNodeIds);
       const selectedEdges = new Set(selectedEdgeIds);
@@ -862,6 +909,23 @@ export async function createCytoscapeRuntime(
         }
       });
       startFocusGlow();
+      paintedSelected = selected;
+      paintedSelectedEdges = selectedEdges;
+      paintedFocused = focusedId ?? null;
+    },
+    setExcluded(nodeIds, edgeIds) {
+      cy.batch(() => {
+        cy.nodes().forEach((n) => {
+          if (n.data("kind") === "label") return;
+          n.data("excluded", nodeIds.has(n.id()) ? 1 : 0);
+        });
+        cy.edges().forEach((e) => {
+          const src = String(e.data("source"));
+          const tgt = String(e.data("target"));
+          const excluded = edgeIds.has(e.id()) || nodeIds.has(src) || nodeIds.has(tgt);
+          e.data("excluded", excluded ? 1 : 0);
+        });
+      });
     },
     setExcludedEdges(edgeIds) {
       cy.batch(() => {

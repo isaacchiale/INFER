@@ -948,8 +948,9 @@ def test_nested_parent_flagged_when_space_contains_children():
         storeys=[{"global_id": "L1", "name": "L1", "elevation": 0.0}],
         spaces=[
             _box_space("PARENT", "L1", 0, 0, 20, 10),
-            _box_space("A", "L1", 1, 1, 5, 5),
-            _box_space("B", "L1", 12, 1, 18, 8),
+            # Together these cover most of the parent, so it is a wrapper.
+            _box_space("A", "L1", 1, 1, 11, 9),
+            _box_space("B", "L1", 11, 1, 19, 9),
             _box_space("OTHER", "L1", 30, 0, 34, 4),
         ],
         doors=[],
@@ -1008,7 +1009,8 @@ def test_nested_child_sharing_parent_walls_is_still_detected():
         storeys=[{"global_id": "L1", "name": "L1", "elevation": 0.0}],
         spaces=[
             _box_space("PARENT", "L1", 0, 0, 20, 10),
-            _box_space("FLUSH", "L1", 0, 0, 5, 5),
+            # Flush to the corner and large enough to be the parent's content.
+            _box_space("FLUSH", "L1", 0, 0, 16, 8),
         ],
         doors=[],
         stairs=[],
@@ -1017,6 +1019,31 @@ def test_nested_child_sharing_parent_walls_is_still_detected():
     by_id = {n.id: n for n in geo.nodes}
     assert by_id["space:PARENT"].nested_parent is True
     assert by_id["space:FLUSH"].nested_parent is False
+
+
+def test_room_containing_a_cupboard_is_not_a_nested_parent():
+    """A bedroom with one small space inside is still the room, not a shell."""
+    ifc = ConnectivityGraph(
+        model_id="m1",
+        variant="ifc",
+        nodes=[
+            GraphNode(id="space:ROOM", kind="space", global_id="ROOM", storey_global_id="L1"),
+            GraphNode(id="space:CUP", kind="space", global_id="CUP", storey_global_id="L1"),
+        ],
+        edges=[],
+    )
+    footprints = FootprintsDocument(
+        model_id="m1",
+        storeys=[{"global_id": "L1", "name": "L1", "elevation": 0.0}],
+        spaces=[
+            _box_space("ROOM", "L1", 0, 0, 5, 4),
+            _box_space("CUP", "L1", 0.3, 0.3, 1.4, 1.5),
+        ],
+        doors=[],
+        stairs=[],
+    )
+    geo = build_geometry_graph(ifc, footprints)
+    assert all(not n.nested_parent for n in geo.nodes)
 
 
 def test_rooms_sharing_one_wall_are_not_nested_parents():
@@ -1072,7 +1099,8 @@ def test_space_in_parent_hole_is_not_nested_child():
             corridor,
             # Lift entirely in the hole — not in walkable corridor.
             _box_space("LIFT", "L1", 7, 3, 10, 7),
-            # Truly nested room in the walkable ring (left wing).
+            # Small room in the walkable ring. It does not cover the corridor,
+            # so the corridor stays a real space rather than a wrapper.
             _box_space("INNER", "L1", 1, 1, 4, 4),
         ],
         doors=[],
@@ -1080,8 +1108,8 @@ def test_space_in_parent_hole_is_not_nested_child():
     )
     geo = build_geometry_graph(ifc, footprints)
     by_id = {n.id: n for n in geo.nodes}
-    # INNER is properly inside the ring → still a nested parent.
-    assert by_id["space:002"].nested_parent is True
+    # One small room inside the ring does not make the corridor a wrapper.
+    assert by_id["space:002"].nested_parent is False
     assert by_id["space:LIFT"].nested_parent is False
     assert by_id["space:INNER"].nested_parent is False
 

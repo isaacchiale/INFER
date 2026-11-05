@@ -113,8 +113,8 @@ export function useNavmeshRouting({
       setStoreyGrids(grids);
     };
 
-    // Exclusion-only: patch dirty storeys' meshes on the main thread, then
-    // repaint just those storeys' grids off-thread.
+    // Exclusion-only: one dirty storey per turn so a bulk remove does not
+    // rebuild every LOWZONE floor inside the click.
     if (dirty !== "all" && prev) {
       if (dirty.size === 0) {
         remember(prev.meshes);
@@ -122,28 +122,47 @@ export function useNavmeshRouting({
       }
       const gen = ++buildGenRef.current;
       setNavmeshBusy(true);
-      const meshes = buildStoreyNavmeshesIncremental(prev.meshes, footprintsDocument, connectivityGraph, {
-        excludedNodeIds,
-        excludedEdgeIds,
-        dirtyStoreyIds: dirty,
-      });
-      remember(meshes);
-      setAllStoreyNavmeshes(meshes);
-      void buildStoreyGridsAsync(
-        meshes.filter((m) => dirty.has(m.storeyId)),
-        footprintsDocument,
-      )
-        .then((dirtyGrids) => {
-          if (gen !== buildGenRef.current) return;
-          const byId = new Map(gridsRef.current.map((g) => [g.storeyId, g]));
-          for (const g of dirtyGrids) byId.set(g.storeyId, g);
-          publishGrids(meshes.map((m) => byId.get(m.storeyId)).filter((g): g is StoreyGrid => !!g));
-        })
-        .catch((err) => console.error("Storey grid rebuild failed", err))
-        .finally(() => {
-          if (gen === buildGenRef.current) setNavmeshBusy(false);
+      const dirtyList = [...dirty];
+      let meshes = prev.meshes;
+      let index = 0;
+      let cancelled = false;
+      const step = () => {
+        if (cancelled || gen !== buildGenRef.current) return;
+        const storeyId = dirtyList[index];
+        if (!storeyId) {
+          remember(meshes);
+          setAllStoreyNavmeshes(meshes);
+          void buildStoreyGridsAsync(
+            meshes.filter((m) => dirty.has(m.storeyId)),
+            footprintsDocument,
+          )
+            .then((dirtyGrids) => {
+              if (gen !== buildGenRef.current) return;
+              const byId = new Map(gridsRef.current.map((g) => [g.storeyId, g]));
+              for (const g of dirtyGrids) byId.set(g.storeyId, g);
+              publishGrids(
+                meshes.map((m) => byId.get(m.storeyId)).filter((g): g is StoreyGrid => !!g),
+              );
+            })
+            .catch((err) => console.error("Storey grid rebuild failed", err))
+            .finally(() => {
+              if (gen === buildGenRef.current) setNavmeshBusy(false);
+            });
+          return;
+        }
+        meshes = buildStoreyNavmeshesIncremental(meshes, footprintsDocument, connectivityGraph, {
+          excludedNodeIds,
+          excludedEdgeIds,
+          dirtyStoreyIds: new Set([storeyId]),
         });
-      return;
+        index += 1;
+        window.setTimeout(step, 0);
+      };
+      const timer = window.setTimeout(step, 0);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
     }
 
     // Full rebuild (model load / graph identity change) ? off the main thread.

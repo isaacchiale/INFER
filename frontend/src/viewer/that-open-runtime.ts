@@ -26,6 +26,7 @@ import type {
 import type { FragmentsModel } from "@thatopen/fragments";
 import type { ExportableGeometrySource } from "@/lib/live-scene-export";
 import { LEGEND } from "@/lib/legend-colors";
+import { roundSharpCorners3 } from "@/lib/tube-corners";
 
 export type ViewerStatusKind = "info" | "error" | "loading";
 
@@ -405,22 +406,20 @@ export async function createThatOpenRuntime(
     }
     if (unique.length < 2) return;
 
-    // Always bevel acute corners first — TubeGeometry's Frenet frame folds
-    // into a flat ribbon at raw 80–90° kinks (the "strange" faceted look).
-    const chamfered = chamferPolyline3(unique, TUBE_CHAMFER_MAX_ANGLE, TUBE_CHAMFER_INSET_M);
-    if (chamfered.length < 2) return;
-
-    // Stairs stay on the walk centreline. CatmullRom on a "gentle" flight
-    // bows between samples and dives into the treads before the bottom step;
-    // only flights with a sharp turn used to skip that curve, which is why
-    // some stairs looked right and others curved down early. Floor runs
-    // still use the smooth curve.
-    let curve: THREE.Curve<THREE.Vector3>;
-    if (role === "stair") {
-      curve = polylineCurve3(chamfered);
-    } else {
-      curve = new THREE.CatmullRomCurve3(chamfered, false, "centripetal");
-    }
+    // Stairs stay on the walk centreline: a straight bevel only, so the tube
+    // does not bow into the treads. Floor corners become a short circular arc.
+    // The floor curve is centripetal Catmull-Rom through those samples so a
+    // leftover kink cannot fold the tube mesh flat. Dense samples keep it
+    // from bowing off the walk.
+    const shaped =
+      role === "stair"
+        ? chamferPolyline3(unique, TUBE_CHAMFER_MAX_ANGLE, TUBE_CHAMFER_INSET_M)
+        : roundSharpCorners3(unique).map((p) => new THREE.Vector3(p.x, p.y, p.z));
+    if (shaped.length < 2) return;
+    const curve =
+      role === "stair"
+        ? polylineCurve3(shaped)
+        : new THREE.CatmullRomCurve3(shaped, false, "centripetal");
     const length = Math.max(curve.getLength(), 0.5);
     const tubular = Math.max(
       12,

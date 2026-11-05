@@ -531,13 +531,41 @@ const CLUSTER_GAP = LAYOUT_NODE_GAP_X * 1.35;
 const ISOLATE_MARGIN = LAYOUT_NODE_W * 0.85 + LAYOUT_NODE_GAP_X * 0.5;
 /** Gap between room clusters and the stair/lift column on the right. */
 const PORTAL_COLUMN_GAP = LAYOUT_NODE_GAP_X * 1.25;
-const EXCLUDED_COLUMN_GAP = LAYOUT_NODE_GAP_X * 1.15;
-const EXCLUDED_GRID_COLS = 3;
 
 /**
  * Force-layout connected clusters (with gravity), pack them so they never
  * intersect, then sit isolates on a ring around the cluster hull — not inside.
  */
+/**
+ * One entry per storey membership. Exclusion and edge edits reuse it so a
+ * right-click does not re-simulate every floor (LOWZONE is ~200 rooms ×
+ * 400 force iterations × 28 storeys — several seconds on the main thread).
+ */
+const STOREY_LAYOUT_CACHE_MAX = 64;
+const storeyLayoutCache = new Map<string, Map<string, { x: number; y: number }>>();
+
+function cachedForceLayoutStorey(
+  modelId: string,
+  nodeIds: string[],
+  edges: Array<{ source: string; target: string }>,
+): Map<string, { x: number; y: number }> {
+  const key = `${modelId}\0${[...nodeIds].sort().join("\0")}`;
+  const hit = storeyLayoutCache.get(key);
+  if (hit) {
+    storeyLayoutCache.delete(key);
+    storeyLayoutCache.set(key, hit);
+    return hit;
+  }
+  const local = forceLayoutStorey(nodeIds, edges);
+  storeyLayoutCache.set(key, local);
+  while (storeyLayoutCache.size > STOREY_LAYOUT_CACHE_MAX) {
+    const oldest = storeyLayoutCache.keys().next().value;
+    if (oldest === undefined) break;
+    storeyLayoutCache.delete(oldest);
+  }
+  return local;
+}
+
 function forceLayoutStorey(
   nodeIds: string[],
   edges: Array<{ source: string; target: string }>,
@@ -638,7 +666,8 @@ function forceLayoutStorey(
 /**
  * Level-banded layout: each storey is force-directed; bands stack top→bottom
  * in elevation order with a fixed {@link LAYOUT_BAND_GAP} between levels.
- * Excluded nodes are parked in a grid to the right of stair/lift portals.
+ * Removed nodes stay where they are and draw dashed — moving them out and
+ * re-simulating the floor made every click rebuild the whole building.
  * Excluded edges stay in the layout (dashed) so node positions do not jump.
  */
 export function buildGraphLayout(
@@ -652,13 +681,8 @@ export function buildGraphLayout(
   const nodes: LayoutNode[] = [];
 
   const spacesByStorey = new Map<string, GraphNode[]>();
-  const excludedSpaces: GraphNode[] = [];
   for (const node of display.nodes) {
     if (node.kind !== "space") continue;
-    if (excludedIds.has(node.id)) {
-      excludedSpaces.push(node);
-      continue;
-    }
     const raw = node.storey_global_id ?? "__none__";
     const key = bandIndex.has(raw) ? raw : "__none__";
     const list = spacesByStorey.get(key) ?? [];
@@ -668,18 +692,17 @@ export function buildGraphLayout(
   for (const list of spacesByStorey.values()) {
     list.sort((a, b) => (a.name || a.global_id).localeCompare(b.name || b.global_id));
   }
-  excludedSpaces.sort((a, b) => (a.name || a.global_id).localeCompare(b.name || b.global_id));
 
   const cellW = LAYOUT_NODE_W + LAYOUT_NODE_GAP_X;
   const cellH = LAYOUT_NODE_H + LAYOUT_NODE_GAP_Y;
 
   // Intra-storey edges only — vertical links don't pull rooms across floors.
-  // Skip anything touching an excluded node so the live network reorganises.
+  // Excluded endpoints stay in the sim input so a later removal hits the
+  // position cache instead of re-running every storey.
   const undirectedIntra: Array<{ source: string; target: string }> = [];
   const seenIntra = new Set<string>();
   for (const edge of display.edges) {
     if (edge.kind === "vertical") continue;
-    if (excludedIds.has(edge.source) || excludedIds.has(edge.target)) continue;
     const a = edge.source < edge.target ? edge.source : edge.target;
     const b = edge.source < edge.target ? edge.target : edge.source;
     const key = `${a}|${b}`;
@@ -708,7 +731,7 @@ export function buildGraphLayout(
     }
 
     const ids = siblings.map((s) => s.id);
-    const local = forceLayoutStorey(ids, undirectedIntra);
+    const local = cachedForceLayoutStorey(graph.model_id, ids, undirectedIntra);
 
     let minX = Infinity;
     let minY = Infinity;
@@ -782,6 +805,7 @@ export function buildGraphLayout(
         w: LAYOUT_NODE_W,
         h: LAYOUT_NODE_H,
         nestedParent: Boolean(node.nested_parent),
+        excluded: excludedIds.has(node.id),
       });
     }
   });
@@ -789,10 +813,7 @@ export function buildGraphLayout(
   // Stair / lift portals: right of every level's clusters (never over Level labels).
   const spaceById = new Map(display.nodes.filter((n) => n.kind === "space").map((n) => [n.id, n]));
   const portals = display.nodes.filter(
-    (n) => (n.kind === "stair" || n.kind === "lift") && !excludedIds.has(n.id),
-  );
-  const excludedPortals = display.nodes.filter(
-    (n) => (n.kind === "stair" || n.kind === "lift") && excludedIds.has(n.id),
+    (n) => n.kind === "stair" || n.kind === "lift",
   );
   const portalsByBand = new Map<number, GraphNode[]>();
 
@@ -845,46 +866,16 @@ export function buildGraphLayout(
         y,
         w: LAYOUT_PORTAL_W,
         h: LAYOUT_PORTAL_H,
+        excluded: excludedIds.has(portal.id),
       });
       y += LAYOUT_PORTAL_H + stackGap;
     }
-  }
-
-  // Excluded nodes: grid to the right of the stair/lift column (restore via right-click).
-  const excludedAll = [...excludedSpaces, ...excludedPortals].sort((a, b) =>
-    (a.name || a.id).localeCompare(b.name || b.id),
-  );
-  if (excludedAll.length) {
-    const excludedColumnX = portalColumnX + LAYOUT_PORTAL_W + EXCLUDED_COLUMN_GAP;
-    const gapX = LAYOUT_NODE_GAP_X * 0.55;
-    const gapY = LAYOUT_NODE_GAP_Y * 0.55;
-    const startY = 24;
-    excludedAll.forEach((node, i) => {
-      const col = i % EXCLUDED_GRID_COLS;
-      const row = Math.floor(i / EXCLUDED_GRID_COLS);
-      const isPortal = node.kind === "stair" || node.kind === "lift";
-      const w = isPortal ? LAYOUT_PORTAL_W : LAYOUT_NODE_W;
-      const h = isPortal ? LAYOUT_PORTAL_H : LAYOUT_NODE_H;
-      const raw = node.name || node.global_id.slice(0, 8);
-      nodes.push({
-        id: node.id,
-        kind: node.kind as "space" | "stair" | "lift",
-        label: raw.length > 20 ? `${raw.slice(0, 18)}…` : raw,
-        x: excludedColumnX + col * (LAYOUT_NODE_W + gapX),
-        y: startY + row * (LAYOUT_NODE_H + gapY),
-        w,
-        h,
-        excluded: true,
-        nestedParent: Boolean(node.nested_parent),
-      });
-    });
   }
 
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const edges: LayoutEdge[] = [];
   const seenEdgeIds = new Set<string>();
   for (const edge of display.edges) {
-    if (excludedIds.has(edge.source) || excludedIds.has(edge.target)) continue;
     if (!byId.has(edge.source) || !byId.has(edge.target)) continue;
     if (seenEdgeIds.has(edge.id)) continue;
     seenEdgeIds.add(edge.id);
@@ -901,7 +892,10 @@ export function buildGraphLayout(
       // undefined — `heal` being absent and `heal: undefined` aren't the
       // same thing under this flag, and LayoutEdge declares it optional.
       ...(heal !== undefined ? { heal } : {}),
-      excluded: excludedEdgeIds.has(edge.id),
+      excluded:
+        excludedEdgeIds.has(edge.id) ||
+        excludedIds.has(edge.source) ||
+        excludedIds.has(edge.target),
     });
   }
 

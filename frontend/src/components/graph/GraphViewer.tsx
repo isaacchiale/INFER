@@ -80,22 +80,31 @@ export function GraphViewer({ className }: { className?: string }) {
     [graph, bands, hasGraph, excludedNodeIds, excludedEdgeIds],
   );
 
-  /** Include edge inferred flags so green styling refreshes on variant switch. */
-  const layoutFingerprint = useMemo(() => {
+  /**
+   * Positions and edge identity only. Exclusion is painted separately so a
+   * remove does not destroy and recreate every Cytoscape element.
+   */
+  const layoutStructureKey = useMemo(() => {
     if (!layout?.nodes.length) return "";
-    const nodes = layout.nodes
-      .map((n) => `${n.id}:${n.x.toFixed(1)}:${n.y.toFixed(1)}:${n.excluded ? 1 : 0}`)
-      .join("|");
-    const edges = layout.edges
-      .map(
-        (e) =>
-          `${e.id}:${e.inferred ? 1 : 0}:${e.heal ?? ""}:${e.excluded ? 1 : 0}`,
-      )
-      .join("|");
-    const excludedKey = [...excludedNodeIds].sort().join(",");
-    const excludedEdgesKey = [...excludedEdgeIds].sort().join(",");
-    return `${nodes}#${edges}#${variant}#${excludedKey}#${excludedEdgesKey}`;
-  }, [layout, variant, excludedNodeIds, excludedEdgeIds]);
+    let h = 2166136261;
+    const mix = (text: string) => {
+      for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+    };
+    for (const n of layout.nodes) {
+      mix(n.id);
+      mix(String(Math.round(n.x)));
+      mix(String(Math.round(n.y)));
+    }
+    for (const e of layout.edges) {
+      mix(e.id);
+      mix(e.inferred ? "1" : "0");
+      mix(e.heal ?? "");
+    }
+    return `${layout.nodes.length}:${layout.edges.length}:${h >>> 0}:${variant}`;
+  }, [layout, variant]);
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const runtimeRef = useRef<CytoscapeRuntime | null>(null);
@@ -203,27 +212,34 @@ export function GraphViewer({ className }: { className?: string }) {
       return;
     }
     let cancelled = false;
-    setVariantBusy(true);
-    setVariantError(null);
-    const run = ids.length
-      ? rehealModelGraph(backendModelId, ids)
-      : getModelGraph(backendModelId, "geometry");
-    void run
-      .then((g) => {
-        if (cancelled) return;
-        liveRehealRef.current = ids.length > 0;
-        setConnectivityGraphOnly(g);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setVariantError(err instanceof Error ? err.message : "Failed to recalculate geometry");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setVariantBusy(false);
-      });
+    // The plan updates from the exclusion set immediately. Geometry reheal
+    // rewrites links and is the slow part — batch a burst of removes into
+    // one request instead of freezing on every click.
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      setVariantBusy(true);
+      setVariantError(null);
+      const run = ids.length
+        ? rehealModelGraph(backendModelId, ids)
+        : getModelGraph(backendModelId, "geometry");
+      void run
+        .then((g) => {
+          if (cancelled) return;
+          liveRehealRef.current = ids.length > 0;
+          setConnectivityGraphOnly(g);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setVariantError(err instanceof Error ? err.message : "Failed to recalculate geometry");
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setVariantBusy(false);
+        });
+    }, 350);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [backendModelId, excludedNodeIds, graphSource, setConnectivityGraphOnly, variant]);
 
@@ -308,8 +324,8 @@ export function GraphViewer({ className }: { className?: string }) {
 
   useEffect(() => {
     if (!engineReady || !runtimeRef.current) return;
-    runtimeRef.current.setExcludedEdges(excludedEdgeIds);
-  }, [excludedEdgeIds, engineReady, layoutFingerprint]);
+    runtimeRef.current.setExcluded(excludedNodeIds, excludedEdgeIds);
+  }, [excludedNodeIds, excludedEdgeIds, engineReady]);
 
   useEffect(() => {
     if (!engineReady || !runtimeRef.current) return;
@@ -318,7 +334,7 @@ export function GraphViewer({ className }: { className?: string }) {
     const shouldFit = Boolean(id && id !== fittedGraphIdRef.current && next.nodes.length);
     if (shouldFit) fittedGraphIdRef.current = id;
     runtimeRef.current.setLayout(next, { fit: shouldFit });
-  }, [layoutFingerprint, engineReady, graphId]);
+  }, [layoutStructureKey, engineReady, graphId]);
 
   useEffect(() => {
     if (!engineReady || !runtimeRef.current) return;

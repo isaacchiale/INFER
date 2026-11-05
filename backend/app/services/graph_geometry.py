@@ -32,6 +32,11 @@ STAIR_INTERSECT_EPS = 1e-4
 # Nested-parent detection (geometry variant highlight only — no removal yet).
 NESTED_CHILD_VERTEX_IN_PARENT = 0.85
 NESTED_CHILD_AREA_RATIO_MAX = 0.98
+# A room that merely contains a cupboard or a sliver is still the room.
+# Only flag a parent when the spaces inside it cover most of its area,
+# i.e. the parent is a wrapper. LOWZONE was marking ~1000 spaces, and
+# removing them deleted real rooms the route still needed.
+NESTED_PARENT_COVERAGE_MIN = 0.5
 # Step child corners off the parent outline before the in/out test (shared walls).
 NESTED_VERTEX_INSET_M = 0.05
 
@@ -1354,11 +1359,10 @@ def _footprint_contained(child: SpaceFootprint, parent: SpaceFootprint) -> bool:
 
 def find_nested_parent_gids(footprints: FootprintsDocument) -> set[str]:
     """
-    Same-storey spaces that contain at least one smaller nested space.
+    Same-storey spaces whose contained children cover at least half the parent.
 
-    These are candidates to remove (near-zero leftover / group label) or
-    reduce to parent−children residual corridor. Detection only — callers
-    flag graph nodes; they do not rewrite the graph yet.
+    A single cupboard inside a bedroom does not make the bedroom a wrapper.
+    Detection only — callers flag graph nodes; they do not rewrite the graph.
     """
     by_storey: dict[str | None, list[SpaceFootprint]] = {}
     for space in _all_complete_spaces(footprints):
@@ -1371,13 +1375,17 @@ def find_nested_parent_gids(footprints: FootprintsDocument) -> set[str]:
             pa = areas[parent.global_id]
             if pa <= STAIR_INTERSECT_EPS:
                 continue
+            covered = 0.0
             for child in group:
                 if child.global_id == parent.global_id:
                     continue
                 ca = areas[child.global_id]
-                if ca >= pa * NESTED_CHILD_AREA_RATIO_MAX:
+                if ca <= STAIR_INTERSECT_EPS or ca >= pa * NESTED_CHILD_AREA_RATIO_MAX:
                     continue
-                if _footprint_contained(child, parent):
+                if not _footprint_contained(child, parent):
+                    continue
+                covered += ca
+                if covered / pa >= NESTED_PARENT_COVERAGE_MIN:
                     parents.add(parent.global_id)
                     break
     return parents

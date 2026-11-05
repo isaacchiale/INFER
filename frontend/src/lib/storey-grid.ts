@@ -886,8 +886,9 @@ function cornerFillet(
 }
 
 /**
- * Flat chamfer when a circular fillet will not fit — still kills the acute
- * kink that folds TubeGeometry into a ribbon, without needing arc clearance.
+ * Short circular arc when a full clearance fillet will not fit. The radius is
+ * the bevel inset, so the bend stays tight. A flat chamfer is the last resort
+ * when even that arc leaves the walkable cells.
  */
 function cornerBevel(
   grid: StoreyGrid,
@@ -912,6 +913,10 @@ function cornerBevel(
   const dot = Math.max(-1, Math.min(1, uix * uox + uiy * uoy));
   const delta = Math.acos(dot);
   if (delta < MIN_TURN_RAD) return null;
+  const half = delta / 2;
+  const tanHalf = Math.tan(half);
+  const cosHalf = Math.cos(half);
+  if (tanHalf < 1e-6 || cosHalf < 1e-6) return null;
   const inset = Math.min(
     CORNER_BEVEL_M,
     incomingLeft * 0.42,
@@ -920,13 +925,40 @@ function cornerBevel(
     outLen * 0.42,
   );
   if (inset < MIN_FILLET_RADIUS_M) return null;
-  const t1 = { x: b.x - uix * inset, y: b.y - uiy * inset };
-  const t2 = { x: b.x + uox * inset, y: b.y + uoy * inset };
-  // One mid-point so Catmull-Rom / TubeGeometry see a soft bend, not a V.
+  const radius = inset / tanHalf;
+  const cross = uix * uoy - uiy * uox;
+  const nx = cross >= 0 ? -uiy : uiy;
+  const ny = cross >= 0 ? uix : -uix;
+  const L = radius * tanHalf;
+  const t1 = { x: b.x - uix * L, y: b.y - uiy * L };
+  const t2 = { x: b.x + uox * L, y: b.y + uoy * L };
+  const cx = t1.x + nx * radius;
+  const cy = t1.y + ny * radius;
+  let a1 = Math.atan2(t1.y - cy, t1.x - cx);
+  const a2 = Math.atan2(t2.y - cy, t2.x - cx);
+  let sweep = a2 - a1;
+  const arcOk = (() => {
+    if (cross >= 0) {
+      while (sweep <= 0) sweep += Math.PI * 2;
+      return sweep <= Math.PI + 1e-3;
+    }
+    while (sweep >= 0) sweep -= Math.PI * 2;
+    return sweep >= -Math.PI - 1e-3;
+  })();
+  if (arcOk) {
+    const steps = Math.max(4, Math.ceil((Math.abs(sweep) * radius) / 0.07));
+    const samples: Point2D[] = [t1];
+    for (let s = 1; s < steps; s++) {
+      const ang = a1 + (sweep * s) / steps;
+      samples.push({ x: cx + Math.cos(ang) * radius, y: cy + Math.sin(ang) * radius });
+    }
+    samples.push(t2);
+    if (samplesWalkable(grid, samples, block)) return { t1, t2, samples };
+  }
   const mid = { x: (t1.x + t2.x) * 0.5, y: (t1.y + t2.y) * 0.5 };
-  const samples = [t1, mid, t2];
-  if (!samplesWalkable(grid, samples, block)) return null;
-  return { t1, t2, samples };
+  const flat = [t1, mid, t2];
+  if (!samplesWalkable(grid, flat, block)) return null;
+  return { t1, t2, samples: flat };
 }
 
 /**
@@ -963,9 +995,8 @@ function stringPullCells(grid: StoreyGrid, cells: number[], block: StepBlock | n
 
 /**
  * Round string-pull corners with clearance-limited circular fillets, then
- * resample so Catmull-Rom cannot bow off the walkable line. Falls back to a
- * short bevel when the arc will not fit — better a soft chamfer than a
- * ribbon-folding 90° kink at a door.
+ * resample so the tube cannot bow off the walkable line. Falls back to a
+ * short arc of the bevel inset, then a flat chamfer, when the wall is too close.
  */
 function filletAndResample(grid: StoreyGrid, pts: Point2D[], block: StepBlock | null): Point2D[] {
   if (pts.length === 0) return pts;
