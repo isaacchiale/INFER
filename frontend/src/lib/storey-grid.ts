@@ -14,6 +14,7 @@
 
 import {
   buildVerticalConnectors,
+  connectorRegionIds,
   regionAtPoint,
   storeyElevationLookup,
   verticalHopCost,
@@ -680,6 +681,20 @@ function hazardCacheKey(opts: GridRouteOpts = {}): string {
   return s ? `${p}#s:${s}` : p;
 }
 
+/**
+ * Every sample sits on a walkable cell, and each step between them is a legal
+ * grid step. A curve that cuts a wall or leaves the landing fails here.
+ */
+export function polylineWalkable(grid: StoreyGrid, points: readonly Point2D[]): boolean {
+  if (points.length < 2) return false;
+  const start = cellAt(grid, points[0]!.x, points[0]!.y);
+  if (start < 0 || grid.region[start] === BLOCKED) return false;
+  for (let i = 1; i < points.length; i++) {
+    if (!segmentClear(grid, points[i - 1]!, points[i]!, 0, null)) return false;
+  }
+  return true;
+}
+
 /** Straight segment stays on steppable cells no closer to walls than `minClear`. */
 function segmentClear(
   grid: StoreyGrid,
@@ -715,7 +730,9 @@ function segmentClear(
 }
 
 /** Straight chord may cost a bit more than the cell walk before we keep the wiggles. */
-const SIMPLIFY_COST_TOLERANCE = 1.15;
+/** A straight chord may cost this much more than the centreline before it is rejected.
+ *  A late left-then-right in an open room was surviving the old 15% cap. */
+const SIMPLIFY_COST_TOLERANCE = 1.28;
 
 /** Scrape-weighted length of the straight segment `a`→`b` (same weights as A*). */
 function segmentScrapeCost(grid: StoreyGrid, a: Point2D, b: Point2D): number {
@@ -745,14 +762,16 @@ function cellsScrapeCost(grid: StoreyGrid, cells: number[], lo: number, hi: numb
 }
 
 /** Biggest circular fillet on a string-pull corner (metres). */
-const MAX_BEND_RADIUS_M = 2.2;
+const MAX_BEND_RADIUS_M = 2.6;
 /** Ignore heading changes smaller than this — they are already "straight". */
 const MIN_TURN_RAD = (18 * Math.PI) / 180;
-/** Fillet may sit closer to walls than string-pull — otherwise door/portal
- *  corners keep 0.4 m clear and R collapses to nothing (sharp Z-turns). */
+/** Fillet samples may pass closer to a wall than the string-pull centreline.
+ *  The radius itself is no longer capped by the clearance at the corner
+ *  cell — that measurement is the doorway, and it was collapsing door
+ *  turns to a bevel. These samples are what keep the arc on the floor. */
 const FILLET_CLEAR_KEEP_M = 0.2;
-/** Each corner may eat at most this fraction of the outgoing edge. */
-const FILLET_EDGE_FRACTION = 0.48;
+/** Each corner may eat at most this fraction of either adjacent edge. */
+const FILLET_EDGE_FRACTION = 0.62;
 /** Smallest fillet/bevel radius still worth drawing (metres). */
 const MIN_FILLET_RADIUS_M = 0.1;
 /** Fallback chamfer inset when a full arc will not fit (metres). */
@@ -767,6 +786,11 @@ function appendResampled(out: Point2D[], from: Point2D, to: Point2D, spacing: nu
     out.push({ x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t });
   }
 }
+
+/** How far a taut corner should sit off the wall before it is filleted.
+ *  0.4 m leaves the bend glued to the corner, so the arc cannot grow and
+ *  the tube creases. 1 m is the same clearance A* already prefers. */
+const CORNER_STANDOFF_M = 1;
 
 /** Walk a pin toward higher clearance so taut corners sit ~PULL_CLEAR_M off the wall. */
 function nudgeClear(grid: StoreyGrid, p: Point2D, block: StepBlock | null): Point2D {
@@ -791,6 +815,49 @@ function nudgeClear(grid: StoreyGrid, p: Point2D, block: StepBlock | null): Poin
     }
     if (best < 0) break;
     idx = best;
+  }
+  return cellCentre(grid, idx);
+}
+
+/**
+ * Slide a taut corner into the open part of its own room.
+ * Stops at {@link CORNER_STANDOFF_M}, and refuses a step that would make
+ * either leg clip a wall. A doorway cell stays put: wandering through the
+ * gate would pull the bend into the next room.
+ */
+function insetTautCorner(
+  grid: StoreyGrid,
+  prev: Point2D,
+  corner: Point2D,
+  next: Point2D,
+  block: StepBlock | null,
+): Point2D {
+  let idx = cellAt(grid, corner.x, corner.y);
+  if (idx < 0) return corner;
+  const home = grid.region[idx]!;
+  if (home < 0) return nudgeClear(grid, corner, block);
+  for (let step = 0; step < 16; step++) {
+    if (grid.clear[idx]! >= CORNER_STANDOFF_M) break;
+    let cand = -1;
+    let bestC = grid.clear[idx]!;
+    const c = idx % grid.cols;
+    const r = (idx - c) / grid.cols;
+    for (let k = 0; k < 8; k++) {
+      const nc = c + DC[k]!;
+      const nr = r + DR[k]!;
+      if (nc < 0 || nc >= grid.cols || nr < 0 || nr >= grid.rows) continue;
+      const v = nr * grid.cols + nc;
+      if (grid.region[v] !== home) continue;
+      if (!canStep(grid, idx, v, block)) continue;
+      if (grid.clear[v]! <= bestC + 1e-4) continue;
+      const centre = cellCentre(grid, v);
+      if (!segmentClear(grid, prev, centre, PULL_CLEAR_M, block)) continue;
+      if (!segmentClear(grid, centre, next, PULL_CLEAR_M, block)) continue;
+      bestC = grid.clear[v]!;
+      cand = v;
+    }
+    if (cand < 0) break;
+    idx = cand;
   }
   return cellCentre(grid, idx);
 }
@@ -839,12 +906,12 @@ function cornerFillet(
   const cosHalf = Math.cos(half);
   if (tanHalf < 1e-6 || cosHalf < 1e-6) return null;
 
-  const idx = cellAt(grid, b.x, b.y);
-  const clear = idx >= 0 ? grid.clear[idx]! : 0;
-  const inset = 1 / cosHalf - 1;
-  const rWall = inset > 1e-6 ? Math.max(0, clear - FILLET_CLEAR_KEEP_M) / inset : MAX_BEND_RADIUS_M;
   const maxL = Math.min(incomingLeft, outgoingLeft, inLen * FILLET_EDGE_FRACTION, outLen * FILLET_EDGE_FRACTION);
-  let R = Math.min(MAX_BEND_RADIUS_M, rWall, maxL / tanHalf);
+  // Clearance at the corner cell is the doorway opening, not the room the
+  // arc swings into. Capping the radius there left door turns as a bevel
+  // while the rest of the route took the full arc. The sample check below
+  // is what keeps the arc on the floor.
+  const R = Math.min(MAX_BEND_RADIUS_M, maxL / tanHalf);
   if (R < MIN_FILLET_RADIUS_M) return null;
 
   const build = (radius: number) => {
@@ -876,11 +943,23 @@ function cornerFillet(
     return { t1, t2, samples };
   };
 
-  // Try progressively smaller arcs — a tight door corner often only fits ~0.15 m.
-  for (const radius of [R, R * 0.65, R * 0.4, 0.18, 0.12]) {
-    if (radius < MIN_FILLET_RADIUS_M) break;
+  // The corner often sits in a doorway, where clearance is the opening, so
+  // it must not cap the radius. It does tell us how open the turn already
+  // is. An arc may swing into a room, but it may not dive into a much
+  // tighter cell than that corner — that dive is what scrapes an L.
+  const bIdx = cellAt(grid, b.x, b.y);
+  const bClear = bIdx >= 0 ? grid.clear[bIdx]! : 0;
+  const diveKeep = Math.max(FILLET_CLEAR_KEEP_M, bClear * 0.5);
+
+  const radii: number[] = [];
+  for (let radius = R; radius >= MIN_FILLET_RADIUS_M && radii.length < 10; radius *= 0.7) {
+    radii.push(radius);
+  }
+  const last = radii[radii.length - 1];
+  if (last !== undefined && last - MIN_FILLET_RADIUS_M > 0.02) radii.push(MIN_FILLET_RADIUS_M);
+  for (const radius of radii) {
     const fillet = build(radius);
-    if (fillet && samplesWalkable(grid, fillet.samples, block)) return fillet;
+    if (fillet && samplesWalkable(grid, fillet.samples, block, diveKeep)) return fillet;
   }
   return null;
 }
@@ -986,11 +1065,12 @@ function stringPullCells(grid: StoreyGrid, cells: number[], block: StepBlock | n
     i = j;
   }
   if (out.length <= 2) return out;
-  return [
-    out[0]!,
-    ...out.slice(1, -1).map((p) => nudgeClear(grid, p, block)),
-    out[out.length - 1]!,
-  ];
+  const inset: Point2D[] = [out[0]!];
+  for (let i = 1; i < out.length - 1; i++) {
+    inset.push(insetTautCorner(grid, inset[i - 1]!, out[i]!, out[i + 1]!, block));
+  }
+  inset.push(out[out.length - 1]!);
+  return inset;
 }
 
 /**
@@ -1027,8 +1107,28 @@ function filletAndResample(grid: StoreyGrid, pts: Point2D[], block: StepBlock | 
   return out;
 }
 
-function smoothCells(grid: StoreyGrid, cells: number[], block: StepBlock | null): Point2D[] {
-  return filletAndResample(grid, stringPullCells(grid, cells, block), block);
+function pinEnds(points: Point2D[], start: Point2D | null, end: Point2D | null): Point2D[] {
+  if (points.length < 2) {
+    if (start && end) return [start, end];
+    return points;
+  }
+  return [start ?? points[0]!, ...points.slice(1, -1), end ?? points[points.length - 1]!];
+}
+
+/**
+ * String-pull the cell walk, attach the real click (or exit) so the last
+ * corner is the one the user sees, then fillet. Rounding before the pin
+ * left an unrounded hook at the end of an otherwise open room.
+ */
+function smoothRoute(
+  grid: StoreyGrid,
+  cells: number[],
+  block: StepBlock | null,
+  start: Point2D | null,
+  end: Point2D | null,
+): Point2D[] {
+  const pulled = pinEnds(stringPullCells(grid, cells, block), start, end);
+  return filletAndResample(grid, pulled, block);
 }
 
 function regionSequence(grid: StoreyGrid, cells: number[]): string[] {
@@ -1081,11 +1181,6 @@ function pinCell(
   return near >= 0 ? { cell: near, region: regionIdx } : null;
 }
 
-function withPins(points: Point2D[], start: Point2D, end: Point2D): Point2D[] {
-  if (points.length < 2) return [start, end];
-  return [start, ...points.slice(1, -1), end];
-}
-
 /** Click-to-click route on one storey: a single A* over the storey grid. */
 export function findGridPath(
   grid: StoreyGrid,
@@ -1125,7 +1220,7 @@ export function findGridPath(
   const graphNodeIds = regionSequence(grid, cells);
   return {
     found: true,
-    points: withPins(smoothCells(grid, cells, block), start, end),
+    points: smoothRoute(grid, cells, block, start, end),
     note: graphNodeIds.length > 1 ? `${graphNodeIds.length - 1} hops` : "Same-region path",
     graphNodeIds,
   };
@@ -1169,7 +1264,7 @@ export function findGridNearestExitPath(
   const graphNodeIds = regionSequence(grid, cells);
   return {
     found: true,
-    points: withPins(smoothCells(grid, cells, block), start, exit.point),
+    points: smoothRoute(grid, cells, block, start, exit.point),
     note: `${Math.max(graphNodeIds.length - 1, 0)} hops to exit`,
     exitPortalId: exit.id,
     graphNodeIds,
@@ -1249,16 +1344,23 @@ function collectLandings(
     for (const c of connectors) {
       const key = `${linkId}@${c.storeyId}`;
       if (opts.blockedConnectorIds?.has(key)) continue;
-      if (opts.blockedSpaceIds?.has(c.spaceId)) continue;
       const grid = gridById.get(c.storeyId);
       if (!grid) continue;
-      const regionIdx = grid.regionIds.indexOf(c.spaceId);
-      if (regionIdx < 0) continue;
-      const own = cellAt(grid, c.point.x, c.point.y);
-      const cell =
-        own >= 0 && grid.region[own] === regionIdx
-          ? own
-          : nearestRegionCell(grid, c.point, regionIdx, GATE_SEARCH_M * 5);
+      const regionIds = connectorRegionIds(c).filter((id) => !opts.blockedSpaceIds?.has(id));
+      let cell = -1;
+      for (const id of regionIds) {
+        const regionIdx = grid.regionIds.indexOf(id);
+        if (regionIdx < 0) continue;
+        const own = cellAt(grid, c.point.x, c.point.y);
+        const found =
+          own >= 0 && grid.region[own] === regionIdx
+            ? own
+            : nearestRegionCell(grid, c.point, regionIdx, GATE_SEARCH_M * 5);
+        if (found >= 0) {
+          cell = found;
+          break;
+        }
+      }
       if (cell < 0) continue;
       const landing: Landing = { key, linkId, storeyId: c.storeyId, cell, point: cellCentre(grid, cell) };
       landings.set(key, landing);
@@ -1441,9 +1543,13 @@ export function findGridMultiStoreyPath(
     }
     const grid = gridById.get(step.storeyId)!;
     const cells = step.reversed ? [...step.cells!].reverse() : step.cells!;
-    let pts = smoothCells(grid, cells, blockedFor(grid));
-    if (step.prev === "__start") pts = [start.point, ...pts.slice(1)];
-    if (key === "__end") pts = [...pts.slice(0, -1), end.point];
+    const pts = smoothRoute(
+      grid,
+      cells,
+      blockedFor(grid),
+      step.prev === "__start" ? start.point : null,
+      key === "__end" ? end.point : null,
+    );
     for (const id of regionSequence(grid, cells)) pushNode(id);
     const last = segments[segments.length - 1];
     if (last && last.storeyId === step.storeyId) last.points.push(...pts.slice(1));
@@ -1653,9 +1759,13 @@ export function findGridNearestExitPathBuilding(
     }
     const grid = gridById.get(step.storeyId)!;
     const cells = step.cells!;
-    let pts = smoothCells(grid, cells, blockedFor(grid));
-    if (step.prev === "__start") pts = [start.point, ...pts.slice(1)];
-    if (exitByKey.has(key)) pts = [...pts.slice(0, -1), hitExit.point];
+    const pts = smoothRoute(
+      grid,
+      cells,
+      blockedFor(grid),
+      step.prev === "__start" ? start.point : null,
+      exitByKey.has(key) ? hitExit.point : null,
+    );
     for (const id of regionSequence(grid, cells)) pushNode(id);
     const last = segments[segments.length - 1];
     if (last && last.storeyId === step.storeyId) last.points.push(...pts.slice(1));

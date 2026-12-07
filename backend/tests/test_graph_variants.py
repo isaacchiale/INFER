@@ -9,11 +9,13 @@ from app.schemas.footprints import (
 )
 from app.schemas.graph import ConnectivityGraph, GraphEdge, GraphNode
 from app.services.graph_geometry import (
+    GEOMETRY_HEAL_REVISION,
     MIN_CLEAR_SPAN_M,
     _frontage_strip_samples,
     _max_clear_span_m,
     _point_hits_wall,
     build_geometry_graph,
+    geometry_stamp_matches,
     reheal_geometry_graph,
 )
 from app.services.graph_topologic import (
@@ -192,6 +194,42 @@ def test_door_inside_room_still_links_nearby_corridor():
                 method="ifc_object_placement",
             )
         ],
+        stairs=[],
+    )
+    geo = build_geometry_graph(ifc, footprints)
+    linked = {
+        (e.source if e.source.startswith("space:") else e.target)
+        for e in geo.edges
+        if e.method == "geom_door_space"
+    }
+    assert linked == {"space:A", "space:B"}
+
+
+def test_door_inside_gross_floor_links_the_rooms_on_each_side():
+    """
+    LOWZONE doors sit in AREA_GFA / an unnamed floor plate, not in the rooms.
+    Those two containers must not use up both slots.
+    """
+    ifc = ConnectivityGraph(
+        model_id="m_gross",
+        variant="ifc",
+        nodes=[
+            GraphNode(id="space:G", kind="space", global_id="G", storey_global_id="L1"),
+            GraphNode(id="space:A", kind="space", global_id="A", storey_global_id="L1"),
+            GraphNode(id="space:B", kind="space", global_id="B", storey_global_id="L1"),
+            GraphNode(id="door:D", kind="door", global_id="D", storey_global_id="L1"),
+        ],
+        edges=[],
+    )
+    footprints = FootprintsDocument(
+        model_id="m_gross",
+        storeys=[{"global_id": "L1", "name": "L1", "elevation": 0.0}],
+        spaces=[
+            _box_space("G", "L1", -10, -10, 10, 10),
+            _box_space("A", "L1", -4, -1, -0.05, 1),
+            _box_space("B", "L1", 0.05, -1, 4, 1),
+        ],
+        doors=[_oriented_door("D", "L1", 0, 0, nx=1, ny=0)],
         stairs=[],
     )
     geo = build_geometry_graph(ifc, footprints)
@@ -1650,12 +1688,89 @@ def test_excluding_nested_parent_reassigns_stair_to_lobby():
     assert "space:L2" in spaces  # other storey kept / still healed
 
 
+def test_geometry_stamp_matches_revision_and_removals():
+    stamp = {"revision": GEOMETRY_HEAL_REVISION, "excluded_node_ids": ["space:A", "space:B"]}
+    assert geometry_stamp_matches(stamp, GEOMETRY_HEAL_REVISION, {"space:B", "space:A"})
+    assert not geometry_stamp_matches(stamp, GEOMETRY_HEAL_REVISION, set())
+    assert not geometry_stamp_matches(
+        {"revision": GEOMETRY_HEAL_REVISION - 1, "excluded_node_ids": ["space:A"]},
+        GEOMETRY_HEAL_REVISION,
+        {"space:A"},
+    )
+    assert not geometry_stamp_matches(None, GEOMETRY_HEAL_REVISION, set())
+
+
+def test_reheal_focus_rebuilds_that_storey_when_nothing_is_removed():
+    node = GraphNode(id="space:A", kind="space", global_id="A", storey_global_id="L1")
+    ifc = ConnectivityGraph(model_id="m", variant="ifc", nodes=[node], edges=[])
+    footprints = FootprintsDocument(
+        model_id="m",
+        storeys=[{"global_id": "L1", "name": "L1", "elevation": 0.0}],
+        spaces=[_box_space("A", "L1", 0, 0, 1, 1)],
+        doors=[],
+        stairs=[],
+    )
+    previous = ConnectivityGraph(
+        model_id="m",
+        variant="geometry",
+        nodes=[node],
+        edges=[
+            GraphEdge(
+                id="stale-space",
+                kind="space_space",
+                source="space:A",
+                target="space:B",
+                method="geom_opening_space",
+                inferred=True,
+            )
+        ],
+    )
+    out = reheal_geometry_graph(
+        ifc,
+        footprints,
+        excluded_node_ids=[],
+        focus_node_ids=["space:A"],
+        previous=previous,
+    )
+    assert out is not previous
+    assert all(edge.id != "stale-space" for edge in out.edges)
+
+
 def test_reheal_empty_exclusions_returns_previous():
     ifc = ConnectivityGraph(model_id="m", variant="ifc", nodes=[], edges=[])
     footprints = FootprintsDocument(model_id="m", storeys=[], spaces=[], doors=[], stairs=[])
     previous = ConnectivityGraph(model_id="m", variant="geometry", nodes=[], edges=[])
     out = reheal_geometry_graph(ifc, footprints, excluded_node_ids=[], previous=previous)
     assert out is previous
+
+
+def test_reheal_full_rebuilds_instead_of_returning_previous():
+    ifc = ConnectivityGraph(model_id="m", variant="ifc", nodes=[], edges=[])
+    footprints = FootprintsDocument(model_id="m", storeys=[], spaces=[], doors=[], stairs=[])
+    previous = ConnectivityGraph(
+        model_id="m",
+        variant="geometry",
+        nodes=[],
+        edges=[
+            GraphEdge(
+                id="stale-space",
+                kind="space_space",
+                source="space:A",
+                target="space:B",
+                method="geom_opening_space",
+                inferred=True,
+            )
+        ],
+    )
+    out = reheal_geometry_graph(
+        ifc,
+        footprints,
+        excluded_node_ids=[],
+        previous=previous,
+        full=True,
+    )
+    assert out is not previous
+    assert all(edge.id != "stale-space" for edge in out.edges)
 
 
 def test_corner_opening_clear_span_follows_outline_order():

@@ -177,11 +177,39 @@ function arcSamples(
 }
 
 /**
+ * How far the fillet may step back before it would cut through a pinned
+ * point (a door centre). A short cap leaves the straight run and makes the
+ * radius too small to draw, so that corner stays on the run.
+ */
+function tangentBeforePin(
+  out: readonly THREE.Vector3[],
+  corner: THREE.Vector3,
+  pins: readonly Vec[] | undefined,
+): number {
+  if (!pins?.length) return Infinity;
+  let travelled = 0;
+  let prev = corner;
+  for (let i = out.length - 1; i >= 0; i--) {
+    const p = out[i]!;
+    travelled += prev.distanceTo(p);
+    prev = p;
+    for (const pin of pins) {
+      const dx = p.x - pin.x;
+      const dy = p.y - pin.y;
+      const dz = p.z - pin.z;
+      if (dx * dx + dy * dy + dz * dz < 0.05 * 0.05) return Math.min(0.04, travelled);
+    }
+    if (travelled > 1.5) break;
+  }
+  return Infinity;
+}
+
+/**
  * Replace sharp corners with a circular arc of at most {@link MAX_RADIUS_M}.
  * Straights stay straight. A corner whose legs are too short for the minimum
- * radius is left alone.
+ * radius is left alone. `pins` are points the arc must not cut away.
  */
-export function roundSharpCorners3(points: readonly Vec[]): Vec[] {
+export function roundSharpCorners3(points: readonly Vec[], pins?: readonly Vec[]): Vec[] {
   const src = points.map((p) => new THREE.Vector3(p.x, p.y, p.z));
   if (src.length < 3) return src.map((p) => ({ x: p.x, y: p.y, z: p.z }));
 
@@ -199,7 +227,12 @@ export function roundSharpCorners3(points: readonly Vec[]): Vec[] {
     const corner = src[i]!;
     const backLen = stableBackLength(out, corner);
     const fwdLen = straightRunForward(src, i);
-    const tangent = Math.min(backLen, fwdLen, MAX_RADIUS_M * tanHalf);
+    const tangent = Math.min(
+      backLen,
+      fwdLen,
+      MAX_RADIUS_M * tanHalf,
+      tangentBeforePin(out, corner, pins),
+    );
     const radius = tangent / tanHalf;
     const back = tangent > 1e-4 ? pointBackFromCorner(out, corner, tangent) : null;
     const fwd = tangent > 1e-4 ? pointForward(src, i, tangent) : null;

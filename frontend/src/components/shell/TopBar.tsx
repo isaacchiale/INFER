@@ -22,6 +22,7 @@ import {
 } from "@/api/models";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { useElapsedSeconds } from "@/lib/use-elapsed-seconds";
 
 function displayName(filename: string): string {
   return filename.replace(/\.(ifc|ifczip|gml|indoorgml)$/i, "");
@@ -38,6 +39,7 @@ export function TopBar() {
     setViewerStatus,
     setModelGraph,
     clearModelGraph,
+    restartModelEdits,
     backendModelId,
     sourceFormat,
   } = useInfer();
@@ -46,6 +48,8 @@ export function TopBar() {
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [loadingId, setLoadingId] = useState<string | null>(null);
   const [rebuilding, setRebuilding] = useState(false);
+  const loadingSeconds = useElapsedSeconds(viewerStatusKind === "loading");
+  const statusAlreadyTimed = /\d+\s*s\b/.test(viewerStatus);
 
   const modelName = pendingIfc
     ? displayName(pendingIfc.name)
@@ -56,7 +60,7 @@ export function TopBar() {
     try {
       setLibrary(await listCachedModels());
     } catch {
-      setLibrary([]);
+      // Keep the last list. A busy geometry calculation used to wipe the menu.
     }
   }, []);
 
@@ -137,6 +141,7 @@ export function TopBar() {
           ? getModelSource(backendModelId, filename)
           : Promise.resolve(null),
       ]);
+      restartModelEdits(backendModelId);
       clearModelGraph();
       if (source) {
         queueIfcBuffer(source.name, source.buffer);
@@ -155,7 +160,7 @@ export function TopBar() {
         `Re-extracted · ${entities.spaces.length} spaces · ${graph.edges.length} links`,
         "info",
       );
-      toast.success(`Re-extracted ${displayName(filename)}`);
+      toast.success(`Re-extracted ${displayName(filename)}. Removals and reviews cleared.`);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Re-extract failed";
       setViewerStatus(message, "error");
@@ -186,7 +191,7 @@ export function TopBar() {
     <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-surface-raised px-3">
       <span className="text-[13px] font-semibold tracking-[0.14em] text-foreground">INFER</span>
 
-      <DropdownMenu open={libraryOpen} onOpenChange={setLibraryOpen}>
+      <DropdownMenu modal={false} open={libraryOpen} onOpenChange={setLibraryOpen}>
         <DropdownMenuTrigger asChild>
           <button className="flex max-w-[min(420px,50vw)] items-center gap-1 rounded-[5px] px-1.5 py-1 text-[13px] text-foreground transition-colors hover:bg-muted">
             <span className="truncate">{modelName}</span>
@@ -265,8 +270,8 @@ export function TopBar() {
 
       <button
         type="button"
-        aria-label="Re-extract from the cached IFC"
-        title="Re-extract entities, footprints, and the graph from the cached IFC"
+        aria-label="Re-extract from the cached IFC and clear removals and reviews"
+        title="Re-extract the cached file, and clear removals and review ticks"
         disabled={!backendModelId || rebuilding || loadingId !== null}
         className="rounded-[5px] p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
         onClick={() => void rebuildCurrent()}
@@ -285,6 +290,7 @@ export function TopBar() {
         title={viewerStatus}
       >
         {viewerStatus}
+        {viewerStatusKind === "loading" && !statusAlreadyTimed ? ` ${loadingSeconds}s` : ""}
       </p>
 
       <div className="ml-auto flex items-center gap-1.5">

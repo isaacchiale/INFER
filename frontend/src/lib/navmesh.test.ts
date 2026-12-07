@@ -11,6 +11,7 @@ import {
   findMultiStoreyNavmeshPath,
   findNavmeshPath,
   findNearestExitPath,
+  omitExcludedFromStoreyNavmesh,
   invalidatePortalEdgeCosts,
   regionAtPoint,
   dirtyStoreysForNavmeshUpdate,
@@ -1063,6 +1064,140 @@ describe("navmesh", () => {
       assert.deepEqual(byStorey.get("S2")?.point, { x: 2, y: 7 });
     });
 
+    it("lands a stair well on the corridor it opens into", () => {
+      const room = (
+        id: string,
+        storey: string,
+        x0: number,
+        x1: number,
+        y0: number,
+        y1: number,
+      ) => ({
+        global_id: id,
+        name: id,
+        storey_global_id: storey,
+        polygon: [
+          { x: x0, y: y0 },
+          { x: x1, y: y0 },
+          { x: x1, y: y1 },
+          { x: x0, y: y1 },
+        ],
+        incomplete: false,
+        method: "ifc_placement_bbox" as const,
+      });
+      const fp: FootprintsDocument = {
+        ...multiStoreyFootprints,
+        storeys: [
+          { global_id: "S1", name: "L1", elevation: 0 },
+          { global_id: "S2", name: "L2", elevation: 3 },
+        ],
+        spaces: [
+          room("WELL", "S1", 0, 4, 0, 4),
+          room("HALL", "S1", 4, 24, 0, 10),
+          room("WELL2", "S2", 0, 4, 0, 4),
+          room("HALL2", "S2", 4, 24, 0, 10),
+        ],
+        stairs: [
+          {
+            global_id: "NEAR",
+            name: "Near",
+            storey_global_id: "S1",
+            polygon: [
+              { x: 0.5, y: 0.5 },
+              { x: 2, y: 0.5 },
+              { x: 2, y: 3 },
+              { x: 0.5, y: 3 },
+            ],
+            incomplete: false,
+            method: "ifc_placement_bbox",
+            walk_path: [
+              { x: 1, y: 1, z: 0.1 },
+              { x: 1, y: 1, z: 2.9 },
+            ],
+            walk_path_method: "mesh_tread_slices",
+          },
+          {
+            global_id: "FAR",
+            name: "Far",
+            storey_global_id: "S1",
+            polygon: [
+              { x: 16, y: 6 },
+              { x: 18, y: 6 },
+              { x: 18, y: 9 },
+              { x: 16, y: 9 },
+            ],
+            incomplete: false,
+            method: "ifc_placement_bbox",
+            walk_path: [
+              { x: 17, y: 8, z: 0.1 },
+              { x: 17, y: 8, z: 2.9 },
+            ],
+            walk_path_method: "mesh_tread_slices",
+          },
+        ],
+      };
+      const vertical = (id: string, space: string) => ({
+        id: `vertical:${id}:${space}`,
+        kind: "vertical" as const,
+        source: `space:${space}`,
+        target: `stair:${id}`,
+        method: "geom_stair_space" as const,
+        inferred: true,
+      });
+      const g: ConnectivityGraph = {
+        ...graph,
+        nodes: [
+          ...graph.nodes,
+          { id: "space:WELL", kind: "space", global_id: "WELL", name: "WELL", storey_global_id: "S1" },
+          { id: "space:HALL", kind: "space", global_id: "HALL", name: "HALL", storey_global_id: "S1" },
+          { id: "space:WELL2", kind: "space", global_id: "WELL2", name: "WELL2", storey_global_id: "S2" },
+          { id: "space:HALL2", kind: "space", global_id: "HALL2", name: "HALL2", storey_global_id: "S2" },
+          { id: "stair:NEAR", kind: "stair", global_id: "NEAR", name: "Near", storey_global_id: "S1" },
+          { id: "stair:FAR", kind: "stair", global_id: "FAR", name: "Far", storey_global_id: "S1" },
+        ],
+        edges: [
+          vertical("NEAR", "WELL"),
+          vertical("NEAR", "WELL2"),
+          vertical("FAR", "HALL"),
+          vertical("FAR", "HALL2"),
+          {
+            id: "open:WELL:HALL",
+            kind: "space_space",
+            source: "space:WELL",
+            target: "space:HALL",
+            method: "geom_opening_space",
+            inferred: true,
+            portal: { x: 4.2, y: 2 },
+          },
+          {
+            id: "open:WELL2:HALL2",
+            kind: "space_space",
+            source: "space:WELL2",
+            target: "space:HALL2",
+            method: "geom_opening_space",
+            inferred: true,
+            portal: { x: 4.2, y: 2 },
+          },
+        ],
+      };
+      const near = buildVerticalConnectors(g, fp).get("stair:NEAR")!;
+      const onS1 = near.find((c) => c.storeyId === "S1")!;
+      assert.equal(onS1.spaceId, "space:HALL");
+      assert.deepEqual(onS1.point, { x: 4.2, y: 2 });
+      const meshes = buildAllStoreyNavmeshes(fp, g);
+      const result = findMultiStoreyNavmeshPath(
+        meshes,
+        g,
+        fp,
+        { storeyId: "S1", point: { x: 6, y: 2 } },
+        { storeyId: "S2", point: { x: 6, y: 2 } },
+        { blockedSpaceIds: new Set(["space:WELL", "space:WELL2"]) },
+      );
+      assert.equal(result.found, true, result.note);
+      assert.ok(result.graphNodeIds.includes("stair:NEAR"), result.graphNodeIds.join(","));
+      assert.ok(!result.graphNodeIds.includes("stair:FAR"));
+    });
+
     it("falls back to the stair footprint centre when walk_path is missing", () => {
       const fp: FootprintsDocument = {
         ...multiStoreyFootprints,
@@ -2045,6 +2180,64 @@ describe("computeBuildingEvacuationLoad performance", () => {
     assert.ok(
       elapsedMs < 1500,
       `computeBuildingEvacuationLoad took ${elapsedMs}ms for ${STOREY_COUNT} storeys x ${STAIR_COUNT} full-height stairs`,
+    );
+  });
+});
+
+describe("omitExcludedFromStoreyNavmesh", () => {
+  const region = (id: string) => ({
+    spaceId: id,
+    globalId: id.slice("space:".length),
+    name: id,
+    polygon: [],
+    holes: [] as { x: number; y: number }[][],
+    wallCutouts: [] as { x: number; y: number }[][],
+  });
+  const mesh: StoreyNavmesh = {
+    storeyId: "S1",
+    regions: [region("space:A"), region("space:B")],
+    portals: [
+      {
+        id: "p-ab",
+        kind: "door",
+        inferred: false,
+        spaceA: "space:A",
+        spaceB: "space:B",
+        point: { x: 0, y: 0 },
+        doorGlobalId: "D",
+      },
+      {
+        id: "p-b",
+        kind: "exit",
+        inferred: false,
+        spaceA: "space:B",
+        spaceB: null,
+        point: { x: 1, y: 1 },
+        doorGlobalId: null,
+      },
+    ],
+  };
+
+  it("returns the same mesh when nothing is removed", () => {
+    assert.equal(omitExcludedFromStoreyNavmesh(mesh, new Set(), new Set()), mesh);
+  });
+
+  it("drops one room and the portal that touched it", () => {
+    const next = omitExcludedFromStoreyNavmesh(mesh, new Set(["space:A"]), new Set());
+    assert.deepEqual(
+      next?.regions.map((r) => r.spaceId),
+      ["space:B"],
+    );
+    assert.deepEqual(
+      next?.portals.map((p) => p.id),
+      ["p-b"],
+    );
+  });
+
+  it("keeps the same mesh when the removed id is not on this floor", () => {
+    assert.equal(
+      omitExcludedFromStoreyNavmesh(mesh, new Set(["stair:S"]), new Set()),
+      mesh,
     );
   });
 });

@@ -13,8 +13,6 @@
  */
 
 import { continuousPolylineForStorey, pointInPolygon } from "@/lib/geometric-path";
-import { buildStoreyNavmesh, type StoreyNavmesh } from "@/lib/navmesh";
-import { buildStoreyGrid, findGridPath, type StoreyGrid } from "@/lib/storey-grid";
 import {
   elevationsForVerticalRemap,
   normalizeElevationsToMetres,
@@ -42,6 +40,8 @@ export type RouteTubeRole = "floor" | "stair";
 export type RouteTubeSegment = {
   points: ThreeCameraPosition[];
   role: RouteTubeRole;
+  /** Door centres the corner fillet must not cut away. */
+  pins?: ThreeCameraPosition[];
 };
 
 export function footprintPlanBounds(doc: FootprintsDocument): PlanBounds | null {
@@ -1230,6 +1230,92 @@ function pushHighTipPastOutline(
   return out;
 }
 
+/**
+ * A tread-slice line often starts on the first tread, one riser above the
+ * landing. LOWZONE's stair is split into kerbs and landings, so that point
+ * sits outside the piece outline and an inside-only lead never runs. Step
+ * back one tread past the nosing and drop to the landing. A line already at
+ * floor height, a vertical column, or a tip several risers up is left alone.
+ */
+function extendBuriedFlightStart(
+  walk: readonly WalkSample[],
+  polygon: readonly PlanXY[] | null | undefined,
+  elevFrom: number,
+  elevTo: number,
+): WalkSample[] {
+  if (!polygon || polygon.length < 3 || walk.length < 3) return walk.map((p) => ({ ...p }));
+  const ring = polygon as { x: number; y: number }[];
+  const out = walk.map((p) => ({ ...p }));
+  const lowAtStart = out[0]!.z <= out[out.length - 1]!.z;
+  const seq = lowAtStart ? out : [...out].reverse();
+  const tip = seq[0]!;
+  // A vertical end column is the authored-line case. Unroll owns that tip.
+  {
+    let column = 0;
+    let prev = tip;
+    for (let i = 1; i < seq.length; i++) {
+      const p = seq[i]!;
+      const dz = p.z - prev.z;
+      const step = Math.hypot(p.x - prev.x, p.y - prev.y);
+      prev = p;
+      if (dz < 0.08) continue;
+      if (step / dz < 0.35) {
+        column += dz;
+        if (column >= 0.2) return out;
+        continue;
+      }
+      break;
+    }
+  }
+
+  let plan = 0;
+  let rise = 0;
+  let prev = tip;
+  let ux = 0;
+  let uy = 0;
+  for (let i = 1; i < seq.length; i++) {
+    const p = seq[i]!;
+    plan += Math.hypot(p.x - prev.x, p.y - prev.y);
+    rise += p.z - prev.z;
+    prev = p;
+    if (rise > 0.12 && plan > 0.15) {
+      const len = Math.hypot(p.x - tip.x, p.y - tip.y);
+      if (len < 1e-6) return out;
+      ux = (p.x - tip.x) / len;
+      uy = (p.y - tip.y) / len;
+      break;
+    }
+  }
+  if (ux === 0 && uy === 0) return out;
+  const runRatio = plan / rise;
+  if (runRatio < 0.45 || runRatio > 3.5) return out;
+  const going = Math.min(0.35, Math.max(0.2, plan * (0.17 / rise)));
+  const riser = Math.min(0.22, Math.max(0.12, rise * (going / plan)));
+
+  const floor = Math.min(elevFrom, elevTo);
+  const above = tip.z - floor;
+  const stepsAbove = above / riser;
+  // On the landing already, or high enough that this is not the first tread.
+  if (stepsAbove <= 0.55 || stepsAbove > 2.6) return out;
+
+  // Only a nearby front edge counts. A far hit is the other side of the landing.
+  let clearance = 0;
+  if (pointInPolygon(tip.x, tip.y, ring)) {
+    const inside = rayRingDistance(tip, { x: -ux, y: -uy }, ring, 1.2);
+    if (inside != null && inside <= going * 1.4) clearance = inside;
+  }
+  const dist = clearance + going * (stepsAbove + 1);
+  const zLand = Math.max(floor, tip.z - riser * (dist / going));
+  const lead: WalkSample = {
+    x: tip.x - ux * dist,
+    y: tip.y - uy * dist,
+    z: zLand,
+  };
+  if (lowAtStart) out.unshift(lead);
+  else out.push(lead);
+  return out;
+}
+
 export function walkPathSamplesForHop(args: {
   from: PlanXY;
   to: PlanXY;
@@ -1262,7 +1348,16 @@ export function walkPathSamplesForHop(args: {
     args.walkPathMethod === "ifc_walking_line"
       ? straightenAuthoredWalk(oriented)
       : oriented;
-  const unrolled = unrollVerticalEndStubs(drawn, args.stairPolygon);
+  // Before the vertical-column unroll. A Duplex stub is already aimed at the
+  // first tread; stretching it again drops the tip through the floor. A slice
+  // that simply starts inside the outline still needs the lead-in.
+  const led = extendBuriedFlightStart(
+    drawn,
+    args.stairPolygon,
+    args.elevFrom,
+    args.elevTo,
+  );
+  const unrolled = unrollVerticalEndStubs(led, args.stairPolygon);
   const pinned = pinWalkTipsToStoreys(unrolled.walk, args.elevFrom, args.elevTo);
   // An upper slice starts inside the stair, so its own low tip has no
   // overhang. Copy the bottom of the whole stair, and apply it only where
@@ -1297,9 +1392,20 @@ function pushTubeSegment(
   samples: WalkSample[],
   role: RouteTubeRole,
   liftOpts: LiftPlanOptions,
+  doors?: readonly DoorAim[],
 ): void {
   const lifted = liftWalkSamples(samples, liftOpts);
-  if (lifted.length >= 2) out.push({ points: lifted, role });
+  if (lifted.length < 2) return;
+  const pins: ThreeCameraPosition[] = [];
+  if (doors?.length) {
+    for (const sample of samples) {
+      for (const door of doors) {
+        if (Math.hypot(sample.x - door.x, sample.y - door.y) > 0.02) continue;
+        pins.push(ifcPlanToThree(sample.x, sample.y, sample.z, liftOpts));
+      }
+    }
+  }
+  out.push(pins.length ? { points: lifted, role, pins } : { points: lifted, role });
 }
 
 function liftWalkSamples(
@@ -1456,7 +1562,7 @@ function sharedLiftContext(
       ? Math.min(...storeyElevationsM)
       : metres.length
         ? Math.min(...metres.map((s) => s.elevation))
-        : 0,
+      : 0,
     modelBounds,
     storeyElevationsM,
     coordInverse: coordInverse ?? null,
@@ -1564,10 +1670,605 @@ export function retargetFloorRunToStairEnd(
   return [tip, ...pts];
 }
 
+function isRailingName(name: string | null | undefined): boolean {
+  return /rail|raling|balustr|handrail|guard/i.test(name ?? "");
+}
+
+function closestOnRing(
+  p: PlanXY,
+  ring: readonly PlanXY[],
+): { x: number; y: number; d: number } {
+  let bestD = Infinity;
+  let bx = p.x;
+  let by = p.y;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i]!;
+    const b = ring[(i + 1) % ring.length]!;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const l2 = dx * dx + dy * dy;
+    const t =
+      l2 < 1e-12
+        ? 0
+        : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2));
+    const x = a.x + t * dx;
+    const y = a.y + t * dy;
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d < bestD) {
+      bestD = d;
+      bx = x;
+      by = y;
+    }
+  }
+  return { x: bx, y: by, d: bestD };
+}
+
+function segmentHitsRing(a: PlanXY, b: PlanXY, ring: readonly PlanXY[]): boolean {
+  if (ring.length < 3) return false;
+  if (pointInPolygon(a.x, a.y, ring) || pointInPolygon(b.x, b.y, ring)) return true;
+  const p: WalkSample = { x: a.x, y: a.y, z: 0 };
+  const q: WalkSample = { x: b.x, y: b.y, z: 0 };
+  for (let i = 0; i < ring.length; i++) {
+    if (segmentHitT(p, q, ring[i]!, ring[(i + 1) % ring.length]!) != null) return true;
+  }
+  return false;
+}
+
+function planPolylineHitsRing(points: readonly PlanXY[], ring: readonly PlanXY[]): boolean {
+  for (let i = 1; i < points.length; i++) {
+    if (segmentHitsRing(points[i - 1]!, points[i]!, ring)) return true;
+  }
+  return false;
+}
+
+/**
+ * Railing hulls near this polyline. A flight climbs into the next storey's
+ * rail, so a storey whose elevation sits within the sample band counts.
+ */
+function railingRingsNear(
+  footprints: FootprintsDocument,
+  samples: readonly WalkSample[],
+): PlanXY[][] {
+  if (samples.length < 2) return [];
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  let z0 = Infinity;
+  let z1 = -Infinity;
+  for (const p of samples) {
+    if (p.x < x0) x0 = p.x;
+    if (p.y < y0) y0 = p.y;
+    if (p.x > x1) x1 = p.x;
+    if (p.y > y1) y1 = p.y;
+    if (p.z < z0) z0 = p.z;
+    if (p.z > z1) z1 = p.z;
+  }
+  const elevOf = new Map<string, number>();
+  for (const s of footprints.storeys ?? []) {
+    if (s.elevation != null && Number.isFinite(s.elevation)) elevOf.set(s.global_id, s.elevation);
+  }
+  const rings: PlanXY[][] = [];
+  for (const item of footprints.furniture ?? []) {
+    if (item.incomplete || !isRailingName(item.name)) continue;
+    const elev = item.storey_global_id ? elevOf.get(item.storey_global_id) : undefined;
+    if (elev != null && (elev > z1 + 1.2 || elev + 3.2 < z0 - 0.4)) continue;
+    const polys = [item.polygon, ...(item.parts ?? [])];
+    for (const poly of polys) {
+      if (poly.length < 3) continue;
+      let ix0 = Infinity;
+      let iy0 = Infinity;
+      let ix1 = -Infinity;
+      let iy1 = -Infinity;
+      for (const p of poly) {
+        if (p.x < ix0) ix0 = p.x;
+        if (p.y < iy0) iy0 = p.y;
+        if (p.x > ix1) ix1 = p.x;
+        if (p.y > iy1) iy1 = p.y;
+      }
+      if (ix1 < x0 - 2 || ix0 > x1 + 2 || iy1 < y0 - 2 || iy0 > y1 + 2) continue;
+      rings.push(poly);
+    }
+  }
+  return rings;
+}
+
+/**
+ * Centreline clearance for the landing curve. The drawn tube radius is
+ * 0.14 m, so the mesh stays off the obstacle.
+ */
+const CURVE_CLEAR_M = 0.4;
+/**
+ * Railing footprints are convex hulls. A long edge that is not parallel to
+ * the chord is the empty span across an L, not a bar. Short edges, and long
+ * edges that lie along the chord, are the metal.
+ */
+const RAIL_EDGE_MAX_M = 0.9;
+/** Hits this close to a pinned flight tip cannot be curved away. */
+const CURVE_TIP_IGNORE_M = 0.2;
+/** Sagitta as a fraction of half the chord. 1 is a semicircle. */
+const CURVE_DEFAULT_K = 0.42;
+const CURVE_KS = [0.18, 0.28, 0.36, 0.42, 0.5, 0.58, 0.66, 0.74, 0.82, 0.9, 1];
+
+function unitPlan(from: PlanXY, to: PlanXY): PlanXY | null {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 0.2) return null;
+  return { x: dx / len, y: dy / len };
+}
+
+/** Direction of travel arriving at `from`, from the chain already built. */
+function arrivalDir(chain: readonly WalkSample[], from: WalkSample): PlanXY | null {
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const dir = unitPlan(chain[i]!, from);
+    if (dir) return dir;
+  }
+  return null;
+}
+
+/**
+ * +1 bulges to the left of the chord (from → to), -1 to the right.
+ * 0 means the flights do not turn in plan, so the join stays straight.
+ */
+function landingTurnSide(
+  chain: readonly WalkSample[],
+  from: WalkSample,
+  to: WalkSample,
+  depart: WalkSample | null,
+): number {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 0.25) return 0;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const arrive = arrivalDir(chain, from);
+  const leave = depart ? unitPlan(to, depart) : null;
+  let score = 0;
+  let w = 0;
+  if (arrive) {
+    score += (arrive.x * nx + arrive.y * ny) * 1.2;
+    w += 1.2;
+  }
+  if (leave) {
+    score -= leave.x * nx + leave.y * ny;
+    w += 1;
+  }
+  if (w === 0) return 0;
+  const avg = score / w;
+  if (Math.abs(avg) < 0.35) return 0;
+  return avg > 0 ? 1 : -1;
+}
+
+/**
+ * Circular arc from `from` to `to`. `k` is the sagitta as a fraction of
+ * half the chord: 0 is the chord, 1 is a semicircle. Endpoints stay on
+ * the flight tips.
+ */
+function arcLandingSamples(
+  from: WalkSample,
+  to: WalkSample,
+  side: number,
+  k: number,
+  n = 17,
+): WalkSample[] {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  const h = Math.max(0, k) * (len / 2);
+  const count = Math.max(3, n);
+  const last = count - 1;
+  if (h < 0.02 || len < 1e-4) {
+    const straight: WalkSample[] = [];
+    for (let i = 0; i < count; i++) {
+      const t = i / last;
+      straight.push({
+        x: from.x + dx * t,
+        y: from.y + dy * t,
+        z: from.z + (to.z - from.z) * t,
+      });
+    }
+    return straight;
+  }
+  const radius = (len * len) / (8 * h) + h / 2;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const mx = (from.x + to.x) / 2;
+  const my = (from.y + to.y) / 2;
+  const cx = mx - side * nx * (radius - h);
+  const cy = my - side * ny * (radius - h);
+  const a0 = Math.atan2(from.y - cy, from.x - cx);
+  const a1 = Math.atan2(to.y - cy, to.x - cx);
+  let sweep = a1 - a0;
+  while (sweep > Math.PI) sweep -= 2 * Math.PI;
+  while (sweep < -Math.PI) sweep += 2 * Math.PI;
+  const mid = a0 + sweep / 2;
+  const bulge =
+    (cx + radius * Math.cos(mid) - mx) * nx * side +
+    (cy + radius * Math.sin(mid) - my) * ny * side;
+  if (bulge < 0) sweep += sweep > 0 ? -2 * Math.PI : 2 * Math.PI;
+  const out: WalkSample[] = [];
+  for (let i = 0; i < count; i++) {
+    const t = i / last;
+    const ang = a0 + sweep * t;
+    out.push({
+      x: i === 0 ? from.x : i === last ? to.x : cx + radius * Math.cos(ang),
+      y: i === 0 ? from.y : i === last ? to.y : cy + radius * Math.sin(ang),
+      z: from.z + (to.z - from.z) * t,
+    });
+  }
+  return out;
+}
+
+function kPreference(k: number): number {
+  const d = Math.abs(k - CURVE_DEFAULT_K);
+  return k <= CURVE_DEFAULT_K ? d : d + 1e-4;
+}
+
+function pointSegDist(p: PlanXY, a: PlanXY, b: PlanXY): { d: number; t: number } {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const l2 = dx * dx + dy * dy;
+  const t = l2 < 1e-12 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2));
+  return { d: Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)), t };
+}
+
+function segSegDist(a: PlanXY, b: PlanXY, c: PlanXY, d: PlanXY): { d: number; t: number } {
+  const hit = segmentHitT({ x: a.x, y: a.y, z: 0 }, { x: b.x, y: b.y, z: 0 }, c, d);
+  if (hit != null) return { d: 0, t: hit };
+  const ac = pointSegDist(c, a, b);
+  const ad = pointSegDist(d, a, b);
+  const ca = pointSegDist(a, c, d);
+  const cb = pointSegDist(b, c, d);
+  let best = ac;
+  if (ad.d < best.d) best = ad;
+  if (ca.d < best.d) best = { d: ca.d, t: 0 };
+  if (cb.d < best.d) best = { d: cb.d, t: 1 };
+  return best;
+}
+
+/**
+ * How close the curve comes to railing metal. The hull interior is the empty
+ * landing beside the bars, so only the outline counts, and only the edges
+ * that are actually bars.
+ */
+function railEdgeGap(samples: readonly WalkSample[], rings: readonly (readonly PlanXY[])[]): number {
+  if (samples.length < 2 || rings.length === 0) return 0;
+  const ax = samples[0]!.x;
+  const ay = samples[0]!.y;
+  const bx = samples[samples.length - 1]!.x;
+  const by = samples[samples.length - 1]!.y;
+  const chordLen = Math.hypot(bx - ax, by - ay) || 1;
+  const ux = (bx - ax) / chordLen;
+  const uy = (by - ay) / chordLen;
+  let gap = 0;
+  for (const ring of rings) {
+    for (let e = 0; e < ring.length; e++) {
+      const c = ring[e]!;
+      const d = ring[(e + 1) % ring.length]!;
+      const elen = Math.hypot(d.x - c.x, d.y - c.y);
+      if (elen < 0.05) continue;
+      const parallel = Math.abs(((d.x - c.x) / elen) * ux + ((d.y - c.y) / elen) * uy) > 0.85;
+      if (elen > RAIL_EDGE_MAX_M && !parallel) continue;
+      for (let i = 1; i < samples.length; i++) {
+        const a = samples[i - 1]!;
+        const b = samples[i]!;
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+        if (segLen < 1e-6) continue;
+        const hit = segSegDist(a, b, c, d);
+        const along = hit.t * segLen;
+        const fromTip =
+          i === 1 ? along : i === samples.length - 1 ? segLen - along : CURVE_TIP_IGNORE_M + 1;
+        if (fromTip < CURVE_TIP_IGNORE_M) continue;
+        if (hit.d < CURVE_CLEAR_M) gap += CURVE_CLEAR_M - hit.d;
+      }
+    }
+  }
+  return gap;
+}
+
+/** How far the curve sits inside a solid obstacle or inside its clearance band. */
+function solidGap(samples: readonly WalkSample[], rings: readonly (readonly PlanXY[])[]): number {
+  let gap = 0;
+  for (const ring of rings) {
+    if (ring.length < 3) continue;
+    for (let i = 1; i < samples.length - 1; i++) {
+      const p = samples[i]!;
+      if (pointInPolygon(p.x, p.y, ring)) {
+        gap += closestOnRing(p, ring).d + CURVE_CLEAR_M;
+        continue;
+      }
+      const d = closestOnRing(p, ring).d;
+      if (d < CURVE_CLEAR_M) gap += CURVE_CLEAR_M - d;
+    }
+    for (let i = 1; i < samples.length; i++) {
+      const a = samples[i - 1]!;
+      const b = samples[i]!;
+      if (!segmentHitsRing(a, b, ring)) continue;
+      const aIn = pointInPolygon(a.x, a.y, ring);
+      const bIn = pointInPolygon(b.x, b.y, ring);
+      if (i === 1 && aIn && !bIn) continue;
+      if (i === samples.length - 1 && bIn && !aIn) continue;
+      if (!aIn && !bIn) gap += CURVE_CLEAR_M;
+    }
+  }
+  return gap;
+}
+
+function wallRingsNear(
+  footprints: FootprintsDocument,
+  samples: readonly WalkSample[],
+): PlanXY[][] {
+  if (samples.length < 2) return [];
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  let z0 = Infinity;
+  let z1 = -Infinity;
+  for (const p of samples) {
+    if (p.x < x0) x0 = p.x;
+    if (p.y < y0) y0 = p.y;
+    if (p.x > x1) x1 = p.x;
+    if (p.y > y1) y1 = p.y;
+    if (p.z < z0) z0 = p.z;
+    if (p.z > z1) z1 = p.z;
+  }
+  const elevOf = new Map<string, number>();
+  for (const s of footprints.storeys ?? []) {
+    if (s.elevation != null && Number.isFinite(s.elevation)) elevOf.set(s.global_id, s.elevation);
+  }
+  const rings: PlanXY[][] = [];
+  for (const wall of footprints.walls ?? []) {
+    if (wall.incomplete || wall.polygon.length < 3) continue;
+    const elev = wall.storey_global_id ? elevOf.get(wall.storey_global_id) : undefined;
+    if (elev != null && (elev > z1 + 1.2 || elev + 3.2 < z0 - 0.4)) continue;
+    let ix0 = Infinity;
+    let iy0 = Infinity;
+    let ix1 = -Infinity;
+    let iy1 = -Infinity;
+    for (const p of wall.polygon) {
+      if (p.x < ix0) ix0 = p.x;
+      if (p.y < iy0) iy0 = p.y;
+      if (p.x > ix1) ix1 = p.x;
+      if (p.y > iy1) iy1 = p.y;
+    }
+    if (ix1 < x0 - 2 || ix0 > x1 + 2 || iy1 < y0 - 2 || iy0 > y1 + 2) continue;
+    rings.push(wall.polygon);
+  }
+  return rings;
+}
+
+/** True when the ring swallows both the chord and a full semicircle. */
+function ringWrapsTurn(
+  ring: readonly PlanXY[],
+  from: WalkSample,
+  to: WalkSample,
+  side: number,
+): boolean {
+  const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+  if (!pointInPolygon(mid.x, mid.y, ring)) return false;
+  const peak = arcLandingSamples(from, to, side, 1, 3)[1]!;
+  return pointInPolygon(peak.x, peak.y, ring);
+}
+
+function landingRailRings(
+  footprints: FootprintsDocument,
+  from: WalkSample,
+  to: WalkSample,
+  side: number,
+): PlanXY[][] {
+  const probe = arcLandingSamples(from, to, side, 1.15, 8);
+  return railingRingsNear(footprints, probe).filter((ring) => ring.length >= 2);
+}
+
+function landingWallRings(
+  footprints: FootprintsDocument,
+  from: WalkSample,
+  to: WalkSample,
+  side: number,
+): PlanXY[][] {
+  const probe = arcLandingSamples(from, to, side, 1.15, 8);
+  const rings: PlanXY[][] = [];
+  for (const ring of wallRingsNear(footprints, probe)) {
+    if (ring.length < 3) continue;
+    if (pointInPolygon(from.x, from.y, ring) && pointInPolygon(to.x, to.y, ring)) continue;
+    if (ringWrapsTurn(ring, from, to, side)) continue;
+    rings.push(ring);
+  }
+  return rings;
+}
+
+/**
+ * Arc across the turn. Starts flatter than a semicircle. A railing on the
+ * bend pushes the arc out until the centreline clears the bars; a wall stops
+ * it from going rounder. Among curves that clear, the one nearest the default
+ * wins, and a tie goes to the flatter curve.
+ */
+function fittedLandingCurve(
+  from: WalkSample,
+  to: WalkSample,
+  side: number,
+  footprints: FootprintsDocument,
+): WalkSample[] {
+  const rails = landingRailRings(footprints, from, to, side);
+  const walls = landingWallRings(footprints, from, to, side);
+  let bestClear: WalkSample[] | null = null;
+  let bestPref = Infinity;
+  let bestScore = Infinity;
+  let bestScorePref = Infinity;
+  let bestScoreSamples = arcLandingSamples(from, to, side, CURVE_DEFAULT_K);
+  for (const k of CURVE_KS) {
+    const samples = arcLandingSamples(from, to, side, k);
+    const railsGap = railEdgeGap(samples, rails);
+    const wallsGap = solidGap(samples, walls);
+    const pref = kPreference(k);
+    if (railsGap <= 1e-4 && wallsGap <= 1e-4 && pref < bestPref) {
+      bestPref = pref;
+      bestClear = samples;
+    }
+    const score = wallsGap * 8 + railsGap;
+    if (score < bestScore - 1e-4 || (Math.abs(score - bestScore) <= 1e-4 && pref < bestScorePref)) {
+      bestScore = score;
+      bestScorePref = pref;
+      bestScoreSamples = samples;
+    }
+  }
+  return bestClear ?? bestScoreSamples;
+}
+
+/** Leaf centre the walk actually used. A shortcut farther out misses the opening. */
+const DOOR_PASS_M = 0.4;
+/**
+ * Straight run through the leaf, each side of the centre. The bend starts
+ * at the end of this run, in the room.
+ */
+const DOOR_THROUGH_M = 0.2;
+/**
+ * Vertices this close to the leaf are the crossing itself and are replaced
+ * by that run. Farther out, the walk's wall clearance is kept.
+ */
+const DOOR_DROP_M = 0.35;
+
+type DoorAim = PlanXY & { nx: number; ny: number };
+
+function distToPlanSegment(p: PlanXY, a: PlanXY, b: PlanXY): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const l2 = dx * dx + dy * dy;
+  if (l2 < 1e-12) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+function distToPlanPolyline(p: PlanXY, pts: readonly PlanXY[]): number {
+  if (pts.length === 0) return Infinity;
+  if (pts.length === 1) return Math.hypot(p.x - pts[0]!.x, p.y - pts[0]!.y);
+  let best = Infinity;
+  for (let i = 1; i < pts.length; i++) {
+    best = Math.min(best, distToPlanSegment(p, pts[i - 1]!, pts[i]!));
+  }
+  return best;
+}
+
+function doorPointsForStorey(
+  footprints: FootprintsDocument,
+  storeyId: string,
+): DoorAim[] {
+  const out: DoorAim[] = [];
+  for (const door of footprints.doors ?? []) {
+    if (door.incomplete || !door.point || door.storey_global_id !== storeyId) continue;
+    const n = door.normal;
+    const len = n ? Math.hypot(n.x, n.y) : 0;
+    out.push({
+      x: door.point.x,
+      y: door.point.y,
+      nx: len > 1e-6 && n ? n.x / len : 0,
+      ny: len > 1e-6 && n ? n.y / len : 0,
+    });
+  }
+  return out;
+}
+
+/**
+ * True when the walk passes through a door and `shortened` does not.
+ * The stair shortcut drops vertices within a few metres of the flight tip;
+ * on this building that tip sits about a metre from the door, so the chord
+ * runs beside the leaf.
+ */
+function shortcutMissesUsedDoor(
+  walk: readonly PlanXY[],
+  shortened: readonly PlanXY[],
+  doors: readonly PlanXY[],
+): boolean {
+  for (const door of doors) {
+    if (distToPlanPolyline(door, walk) > DOOR_PASS_M) continue;
+    if (distToPlanPolyline(door, shortened) > DOOR_PASS_M) return true;
+  }
+  return false;
+}
+
+function orientCrossing(axis: PlanXY, before: readonly PlanXY[], after: readonly PlanXY[], door: PlanXY): PlanXY {
+  const anchor = before.length ? before[before.length - 1] : null;
+  const ahead = after.length ? after[0] : null;
+  const dir = anchor && ahead
+    ? { x: ahead.x - anchor.x, y: ahead.y - anchor.y }
+    : anchor
+      ? { x: door.x - anchor.x, y: door.y - anchor.y }
+      : ahead
+        ? { x: ahead.x - door.x, y: ahead.y - door.y }
+        : null;
+  if (dir && dir.x * axis.x + dir.y * axis.y < 0) return { x: -axis.x, y: -axis.y };
+  return axis;
+}
+
+function dedupePlan(points: readonly PlanXY[]): PlanXY[] {
+  const out: PlanXY[] = [];
+  for (const p of points) {
+    const last = out[out.length - 1];
+    if (last && Math.hypot(last.x - p.x, last.y - p.y) <= 0.05) continue;
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Replace the local approach with a straight run through the leaf centre.
+ * Only the crossing itself is replaced. The walk on either side, including
+ * its clearance from walls, stays.
+ */
+function pinPlanThroughDoors(
+  plan: readonly PlanXY[],
+  walk: readonly PlanXY[],
+  doors: readonly DoorAim[],
+  tip: PlanXY,
+): PlanXY[] {
+  let pts = plan;
+  for (const door of doors) {
+    if (distToPlanPolyline(door, walk) > DOOR_PASS_M) continue;
+    if (pts.length < 2) continue;
+    let bestI = 1;
+    let bestD = Infinity;
+    for (let i = 1; i < pts.length; i++) {
+      const d = distToPlanSegment(door, pts[i - 1]!, pts[i]!);
+      if (d < bestD) {
+        bestD = d;
+        bestI = i;
+      }
+    }
+    const isTip = (p: PlanXY) => Math.hypot(p.x - tip.x, p.y - tip.y) <= 0.05;
+    const keep = (p: PlanXY) => isTip(p) || Math.hypot(p.x - door.x, p.y - door.y) > DOOR_DROP_M;
+    const before = pts.slice(0, bestI).filter(keep);
+    const after = pts.slice(bestI).filter(keep);
+    let axis = { x: door.nx, y: door.ny };
+    if (Math.hypot(axis.x, axis.y) < 1e-6) {
+      const a = before.length ? before[before.length - 1] : null;
+      const b = after.length ? after[0] : null;
+      const dx = a ? door.x - a.x : b ? b.x - door.x : 0;
+      const dy = a ? door.y - a.y : b ? b.y - door.y : 1;
+      const len = Math.hypot(dx, dy) || 1;
+      axis = { x: dx / len, y: dy / len };
+    }
+    axis = orientCrossing(axis, before, after, door);
+    const centre = { x: door.x, y: door.y };
+    const entry = { x: door.x - axis.x * DOOR_THROUGH_M, y: door.y - axis.y * DOOR_THROUGH_M };
+    const exit = { x: door.x + axis.x * DOOR_THROUGH_M, y: door.y + axis.y * DOOR_THROUGH_M };
+    pts = dedupePlan([...before, entry, centre, exit, ...after]);
+  }
+  return pts;
+}
+
 /**
  * Append a floor run that meets the stair at `stairEnd` (walk-path tip).
  * The junction uses the stair tip's Z so the tube does not dip to the
  * storey elevation at a room centroid.
+ *
+ * The navmesh walk already goes around railings. Retargeting onto the
+ * flight tip can throw that detour away; if the shortcut crosses a rail,
+ * keep the walk. A door the walk used is then pinned to the leaf centre,
+ * with a straight run long enough that the bend into the stair happens
+ * outside the frame.
  */
 function appendFloorRunToStair(
   chain: WalkSample[],
@@ -1575,63 +2276,361 @@ function appendFloorRunToStair(
   floorElevation: number,
   stairEnd: WalkSample,
   side: "entry" | "exit",
+  rings: readonly (readonly PlanXY[])[] = [],
+  doorPoints: readonly DoorAim[] = [],
 ): void {
   const retargeted = retargetFloorRunToStairEnd(points, stairEnd, side);
-  if (side === "entry") {
-    for (let i = 0; i < retargeted.length; i++) {
-      const p = retargeted[i]!;
-      const isTip = i === retargeted.length - 1;
-      appendSample(chain, {
-        x: p.x,
-        y: p.y,
-        z: isTip ? stairEnd.z : floorElevation,
-      });
+  const hits = (pts: readonly PlanXY[]) => rings.some((ring) => planPolylineHitsRing(pts, ring));
+  const trimmed = hits(retargeted) && !hits(points) ? [...points] : retargeted;
+  const tip = { x: stairEnd.x, y: stairEnd.y };
+  const withTip = (pts: readonly PlanXY[]): PlanXY[] =>
+    side === "entry" ? [...pts.slice(0, -1), tip] : [tip, ...pts.slice(1)];
+  let plan = withTip(trimmed);
+  if (shortcutMissesUsedDoor(points, plan, doorPoints)) {
+    plan = withTip(points);
+    // The door was the endpoint the tip swap removed.
+    if (shortcutMissesUsedDoor(points, plan, doorPoints)) {
+      plan = side === "entry" ? [...points, tip] : [tip, ...points];
     }
-  } else {
-    for (let i = 0; i < retargeted.length; i++) {
-      const p = retargeted[i]!;
-      const isTip = i === 0;
-      appendSample(chain, {
-        x: p.x,
-        y: p.y,
-        z: isTip ? stairEnd.z : floorElevation,
-      });
-    }
+  }
+  plan = pinPlanThroughDoors(plan, points, doorPoints, tip);
+  for (let i = 0; i < plan.length; i++) {
+    const p = plan[i]!;
+    const isTip = side === "entry" ? i === plan.length - 1 : i === 0;
+    appendSample(chain, {
+      x: p.x,
+      y: p.y,
+      z: isTip ? stairEnd.z : floorElevation,
+    });
   }
 }
 
-/**
- * Walk the landing between two flight tips the same way a floor route does:
- * one A* on that storey's grid. A straight join cuts through walls.
- * Returns null when there is no grid path, so the caller keeps the chord.
- */
-const landingGrids = new WeakMap<
-  FootprintsDocument,
-  Map<string, { graph: ConnectivityGraph; mesh: StoreyNavmesh; grid: StoreyGrid }>
->();
+/** Partial flights closer than this to the hop height are already one climb. */
+const HOP_COVERED_FRACTION = 0.75;
+/** Another round of the same shaft, in plan, not a stair across the floor. */
+const LANDING_SHAFT_M = 8;
+/** Kerbs are thinner than this. A landing slab is the piece the thread follows. */
+const LANDING_MIN_SLAB_M2 = 2;
 
-function landingAStar(
+function polygonArea(poly: readonly PlanXY[]): number {
+  let sum = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i]!;
+    const q = poly[(i + 1) % poly.length]!;
+    sum += p.x * q.y - q.x * p.y;
+  }
+  return Math.abs(sum) / 2;
+}
+
+function stairPlanCentroid(stair: StairFootprint): PlanXY | null {
+  if (stair.polygon.length >= 3) {
+    let x = 0;
+    let y = 0;
+    for (const p of stair.polygon) {
+      x += p.x;
+      y += p.y;
+    }
+    return { x: x / stair.polygon.length, y: y / stair.polygon.length };
+  }
+  const walk = stair.walk_path;
+  if (!walk?.length) return null;
+  let x = 0;
+  let y = 0;
+  for (const p of walk) {
+    x += p.x;
+    y += p.y;
+  }
+  return { x: x / walk.length, y: y / walk.length };
+}
+
+function walkPlanBox(walk: readonly WalkSample[]): {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+} {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const p of walk) {
+    if (p.x < x0) x0 = p.x;
+    if (p.y < y0) y0 = p.y;
+    if (p.x > x1) x1 = p.x;
+    if (p.y > y1) y1 = p.y;
+  }
+  return { x0, y0, x1, y1 };
+}
+
+function planBoxesNear(
+  a: { x0: number; y0: number; x1: number; y1: number },
+  b: { x0: number; y0: number; x1: number; y1: number },
+  pad: number,
+): boolean {
+  return a.x0 - pad <= b.x1 && b.x0 <= a.x1 + pad && a.y0 - pad <= b.y1 && b.y0 <= a.y1 + pad;
+}
+
+/** Same centreline copied onto a kerb and its landing counts once. */
+function walkIdentity(walk: readonly WalkSample[]): string {
+  const a = walk[0]!;
+  const b = walk[walk.length - 1]!;
+  const r = (n: number) => Math.round(n * 5) / 5;
+  return `${r(a.x)},${r(a.y)},${r(a.z)},${r(b.x)},${r(b.y)},${r(b.z)}`;
+}
+
+function climbOrder(walk: readonly WalkSample[]): WalkSample[] {
+  const copy = walk.map((p) => ({ ...p }));
+  if (copy[0]!.z > copy[copy.length - 1]!.z + 0.05) copy.reverse();
+  return copy;
+}
+
+/**
+ * Landing slab under the gap between two flight tips.
+ * The smallest stair polygon that contains the midpoint — a kerb is too thin
+ * to qualify, and a larger wrapper loses to the slab itself.
+ */
+function landingSlabPolygon(
   footprints: FootprintsDocument,
-  graph: ConnectivityGraph,
-  storeyId: string,
   from: PlanXY,
   to: PlanXY,
-): PlanXY[] | null {
-  let byStorey = landingGrids.get(footprints);
-  if (!byStorey) {
-    byStorey = new Map();
-    landingGrids.set(footprints, byStorey);
+  near: PlanXY,
+): readonly PlanXY[] | null {
+  const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
+  let best: { area: number; poly: readonly PlanXY[] } | null = null;
+  for (const stair of footprints.stairs ?? []) {
+    const poly = stair.polygon;
+    if (stair.incomplete || poly.length < 3) continue;
+    if (!pointInPolygon(mid.x, mid.y, poly)) continue;
+    const area = polygonArea(poly);
+    if (area < LANDING_MIN_SLAB_M2) continue;
+    const centre = stairPlanCentroid(stair);
+    if (!centre || Math.hypot(centre.x - near.x, centre.y - near.y) > 12) continue;
+    if (!best || area < best.area) best = { area, poly };
   }
-  let packed = byStorey.get(storeyId);
-  if (!packed || packed.graph !== graph) {
-    const mesh = buildStoreyNavmesh(footprints, graph, storeyId);
-    if (!mesh.regions.length) return null;
-    packed = { graph, mesh, grid: buildStoreyGrid(mesh, footprints) };
-    byStorey.set(storeyId, packed);
+  return best?.poly ?? null;
+}
+
+/**
+ * Straight run across a landing when the flights do not turn in plan.
+ * A landing slab uses its long axis. The tips stay put so the tube meets
+ * the flights. A real turn uses {@link fittedLandingCurve} instead.
+ */
+function landingThread(
+  from: WalkSample,
+  to: WalkSample,
+  polygon: readonly PlanXY[] | null,
+): WalkSample[] {
+  const plan = stairSplicePlanSamples(from, to, polygon, 8);
+  const out: WalkSample[] = [];
+  const last = plan.length - 1;
+  for (let i = 0; i < plan.length; i++) {
+    const t = last === 0 ? 0 : i / last;
+    const p = plan[i]!;
+    out.push({
+      x: i === 0 ? from.x : i === last ? to.x : p.x,
+      y: i === 0 ? from.y : i === last ? to.y : p.y,
+      z: from.z + (to.z - from.z) * t,
+    });
   }
-  const path = findGridPath(packed.grid, packed.mesh, from, to);
-  if (!path.found || path.points.length < 2) return null;
-  return path.points;
+  return out;
+}
+
+function appendLandingThread(
+  chain: WalkSample[],
+  from: WalkSample,
+  to: WalkSample,
+  polygon: readonly PlanXY[] | null,
+  footprints: FootprintsDocument,
+  depart: WalkSample | null,
+): void {
+  if (Math.hypot(to.x - from.x, to.y - from.y) < 0.25) return;
+  let a = from;
+  let b = to;
+  if (Math.abs(from.z - to.z) < 0.4) {
+    const z = (from.z + to.z) / 2;
+    a = { ...from, z };
+    b = { ...to, z };
+    const prev = chain[chain.length - 1];
+    if (prev && Math.hypot(prev.x - from.x, prev.y - from.y) < 0.08) {
+      chain[chain.length - 1] = { ...prev, z };
+    }
+  }
+  const side = landingTurnSide(chain, a, b, depart);
+  const thread =
+    side === 0 ? landingThread(a, b, polygon) : fittedLandingCurve(a, b, side, footprints);
+  for (const p of thread) appendSample(chain, p);
+}
+
+/**
+ * Rounds of one shaft that together climb a storey taller than a single flight.
+ * A walk that already covers the hop is left alone — that line already follows
+ * its own landing corners. Identical lines on a kerb and its landing collapse.
+ */
+function shaftRounds(
+  footprints: FootprintsDocument,
+  primary: StairFootprint,
+  elevFrom: number,
+  elevTo: number,
+): StairFootprint[] {
+  const walk = primary.walk_path;
+  const span = walk?.length ? walkPathZSpan(walk) : null;
+  const hopLo = Math.min(elevFrom, elevTo);
+  const hopHi = Math.max(elevFrom, elevTo);
+  const hopH = hopHi - hopLo;
+  if (!walk || !span || hopH < 0.5) return [primary];
+  if (span.z1 - span.z0 >= hopH * HOP_COVERED_FRACTION) return [primary];
+  const origin = stairPlanCentroid(primary);
+  const primaryBox = walkPlanBox(walk);
+  if (!origin) return [primary];
+
+  const bestByKey = new Map<string, StairFootprint>();
+  for (const stair of footprints.stairs ?? []) {
+    const piece = stair.walk_path;
+    if (!piece || piece.length < 2) continue;
+    const pieceSpan = walkPathZSpan(piece);
+    if (!pieceSpan) continue;
+    if (pieceSpan.z1 - pieceSpan.z0 >= hopH * HOP_COVERED_FRACTION) continue;
+    if (elevationOverlap(pieceSpan.z0, pieceSpan.z1, hopLo, hopHi) < 0.8) continue;
+    const centre = stairPlanCentroid(stair);
+    if (!centre || Math.hypot(centre.x - origin.x, centre.y - origin.y) > LANDING_SHAFT_M) {
+      continue;
+    }
+    if (!planBoxesNear(primaryBox, walkPlanBox(piece), 2.5)) continue;
+    const key = walkIdentity(piece);
+    const prev = bestByKey.get(key);
+    if (!prev || polygonArea(stair.polygon) > polygonArea(prev.polygon)) {
+      bestByKey.set(key, stair);
+    }
+  }
+  const rounds = [...bestByKey.values()];
+  if (rounds.length < 2) return [primary];
+  rounds.sort((a, b) => walkPathZSpan(a.walk_path!)!.z0 - walkPathZSpan(b.walk_path!)!.z0);
+  return rounds;
+}
+
+/** Low-to-high rounds of one hop, with a landing thread in each plan gap. */
+function stitchFlightWalks(
+  rounds: readonly StairFootprint[],
+  footprints: FootprintsDocument,
+  near: PlanXY,
+): WalkSample[] {
+  const out: WalkSample[] = [];
+  for (const round of rounds) {
+    const seq = climbOrder(round.walk_path!);
+    if (out.length) {
+      const from = out[out.length - 1]!;
+      const to = seq[0]!;
+      if (Math.abs(from.z - to.z) < 0.4) {
+        const z = (from.z + to.z) / 2;
+        for (let i = 0; i < seq.length; i++) {
+          if (seq[i]!.z < z) seq[i] = { ...seq[i]!, z };
+          else break;
+        }
+      }
+      appendLandingThread(
+        out,
+        out[out.length - 1]!,
+        seq[0]!,
+        landingSlabPolygon(footprints, from, seq[0]!, near),
+        footprints,
+        seq.length > 1 ? seq[1]! : null,
+      );
+    }
+    for (const p of seq) appendSample(out, p);
+  }
+  return out;
+}
+
+function planLength(walk: readonly WalkSample[]): number {
+  let n = 0;
+  for (let i = 1; i < walk.length; i++) {
+    n += Math.hypot(walk[i]!.x - walk[i - 1]!.x, walk[i]!.y - walk[i - 1]!.y);
+  }
+  return n;
+}
+
+/**
+ * A full walking line in this shaft already follows the landing.
+ * Stitching the short kerbs instead draws a chord across the turn, through
+ * the railing. Use the longest line that actually covers the hop.
+ */
+function longerCoveringWalk(
+  footprints: FootprintsDocument,
+  primary: StairFootprint,
+  elevFrom: number,
+  elevTo: number,
+): StairFootprint | null {
+  const hopLo = Math.min(elevFrom, elevTo);
+  const hopHi = Math.max(elevFrom, elevTo);
+  const hopH = hopHi - hopLo;
+  const primaryWalk = primary.walk_path;
+  if (hopH < 0.5 || !primaryWalk || primaryWalk.length < 2) return null;
+  const origin = stairPlanCentroid(primary);
+  if (!origin) return null;
+  const primaryBox = walkPlanBox(primaryWalk);
+  let best: StairFootprint | null = null;
+  let bestLen = -1;
+  for (const stair of footprints.stairs ?? []) {
+    const piece = stair.walk_path;
+    if (!piece || piece.length < 2) continue;
+    const span = walkPathZSpan(piece);
+    if (!span || span.z1 - span.z0 < hopH * HOP_COVERED_FRACTION) continue;
+    if (elevationOverlap(span.z0, span.z1, hopLo, hopHi) < 0.8) continue;
+    const centre = stairPlanCentroid(stair);
+    if (!centre || Math.hypot(centre.x - origin.x, centre.y - origin.y) > LANDING_SHAFT_M) {
+      continue;
+    }
+    if (!planBoxesNear(primaryBox, walkPlanBox(piece), 2.5)) continue;
+    const len = planLength(piece);
+    if (len > bestLen) {
+      best = stair;
+      bestLen = len;
+    }
+  }
+  if (!best) return null;
+  const primarySpan = walkPathZSpan(primaryWalk);
+  const primaryCovers =
+    primarySpan != null && primarySpan.z1 - primarySpan.z0 >= hopH * HOP_COVERED_FRACTION;
+  if (primaryCovers && planLength(primaryWalk) >= bestLen - 0.05) return null;
+  return best;
+}
+
+function walkSamplesCoveringHop(args: {
+  footprints: FootprintsDocument;
+  stair: StairFootprint;
+  from: PlanXY;
+  to: PlanXY;
+  elevFrom: number;
+  elevTo: number;
+}): WalkSample[] {
+  const covered = longerCoveringWalk(
+    args.footprints,
+    args.stair,
+    args.elevFrom,
+    args.elevTo,
+  );
+  const stair = covered ?? args.stair;
+  const rounds = covered
+    ? [stair]
+    : shaftRounds(args.footprints, args.stair, args.elevFrom, args.elevTo);
+  const near =
+    stairPlanCentroid(args.stair) ?? {
+      x: (args.from.x + args.to.x) / 2,
+      y: (args.from.y + args.to.y) / 2,
+    };
+  const walkPath =
+    rounds.length >= 2
+      ? stitchFlightWalks(rounds, args.footprints, near)
+      : stair.walk_path!;
+  return walkPathSamplesForHop({
+    from: args.from,
+    to: args.to,
+    elevFrom: args.elevFrom,
+    elevTo: args.elevTo,
+    walkPath,
+    stairPolygon: stair.polygon.length >= 3 ? stair.polygon : null,
+    walkPathMethod: stair.walk_path_method,
+  });
 }
 
 /**
@@ -1639,8 +2638,9 @@ function landingAStar(
  *
  * Floor runs (blue) and stair/lift climbs (red) are separate segments that
  * meet at the walk-path tips — so you can see exactly where the shaft starts
- * and ends between storeys. Between two flights the landing is an A* walk
- * on that floor, not a straight chord.
+ * and ends between storeys. An intermediate landing is a flat curve between
+ * the flight tips, bent only enough to clear walls and railings. The blue
+ * floor tube meets the shaft only at the first and last landing.
  *
  * Callers should not also lift the consumed floor segments on their own.
  */
@@ -1652,10 +2652,10 @@ export function appendVerticalTubeSplices(args: {
   metres: Array<{ global_id: string; elevation: number }>;
   liftOpts: LiftPlanOptions;
   verticalLinkIds?: readonly string[] | null;
-  /** Used to walk the landing between two flights. Without it the join stays a chord. */
+  /** Kept so callers can still pass the route graph. Landing threads do not use it. */
   graph?: ConnectivityGraph | null;
 }): RouteTubeSegment[] {
-  const { segments, footprints, metres, liftOpts, verticalLinkIds, graph } = args;
+  const { segments, footprints, metres, liftOpts, verticalLinkIds } = args;
   if (segments.length < 1) return [];
 
   const verticals = (verticalLinkIds ?? []).filter(
@@ -1686,21 +2686,17 @@ export function appendVerticalTubeSplices(args: {
             linkId ?? null,
           )
         : null;
-    const rawWalk =
-      stair?.walk_path && stair.walk_path.length >= 2 ? stair.walk_path : null;
-    const stairPolygon =
-      stair?.polygon && stair.polygon.length >= 3 ? stair.polygon : null;
-    const walk = rawWalk
-      ? walkPathSamplesForHop({
-          from,
-          to,
-          elevFrom,
-          elevTo,
-          walkPath: rawWalk,
-          walkPathMethod: stair?.walk_path_method,
-          stairPolygon,
-        })
-      : null;
+    const walk =
+      stair?.walk_path && stair.walk_path.length >= 2
+        ? walkSamplesCoveringHop({
+            footprints,
+            stair,
+            from,
+            to,
+            elevFrom,
+            elevTo,
+          })
+        : null;
     hops.push({
       segFrom: i,
       segTo: i + 1,
@@ -1748,6 +2744,7 @@ export function appendVerticalTubeSplices(args: {
         i += 1;
         continue;
       }
+      const rings = railingRingsNear(footprints, shaft);
       const entryTip = shaft[0]!;
       const exitTip = shaft[shaft.length - 1]!;
 
@@ -1758,8 +2755,16 @@ export function appendVerticalTubeSplices(args: {
         hop.elevFrom,
         entryTip,
         "entry",
+        rings,
+        doorPointsForStorey(footprints, segments[hop.segFrom]!.storeyId),
       );
-      pushTubeSegment(out, entry, "floor", liftOpts);
+      pushTubeSegment(
+        out,
+        entry,
+        "floor",
+        liftOpts,
+        doorPointsForStorey(footprints, segments[hop.segFrom]!.storeyId),
+      );
       pushTubeSegment(out, shaft, "stair", liftOpts);
 
       const exit: WalkSample[] = [];
@@ -1769,8 +2774,16 @@ export function appendVerticalTubeSplices(args: {
         hop.elevTo,
         exitTip,
         "exit",
+        rings,
+        doorPointsForStorey(footprints, segments[hop.segTo]!.storeyId),
       );
-      pushTubeSegment(out, exit, "floor", liftOpts);
+      pushTubeSegment(
+        out,
+        exit,
+        "floor",
+        liftOpts,
+        doorPointsForStorey(footprints, segments[hop.segTo]!.storeyId),
+      );
 
       consumed.add(hop.segFrom);
       consumed.add(hop.segTo);
@@ -1792,23 +2805,23 @@ export function appendVerticalTubeSplices(args: {
       const prevTip = prev.walk?.[prev.walk.length - 1];
       const nextTip = next.walk?.[0];
       if (
-        graph &&
         prev.kind === "stair" &&
         next.kind === "stair" &&
         prevTip &&
         nextTip
       ) {
-        const walked = landingAStar(
-          footprints,
-          graph,
-          segments[next.segFrom]!.storeyId,
+        const near = {
+          x: (prevTip.x + nextTip.x) / 2,
+          y: (prevTip.y + nextTip.y) / 2,
+        };
+        appendLandingThread(
+          shaft,
           prevTip,
           nextTip,
+          landingSlabPolygon(footprints, prevTip, nextTip, near),
+          footprints,
+          next.walk && next.walk.length > 1 ? next.walk[1]! : null,
         );
-        if (walked) {
-          const z = next.elevFrom;
-          for (const p of walked) appendSample(shaft, { x: p.x, y: p.y, z });
-        }
       }
       for (const p of next.walk!) appendSample(shaft, p);
     }
@@ -1816,6 +2829,7 @@ export function appendVerticalTubeSplices(args: {
       i = j;
       continue;
     }
+    const rings = railingRingsNear(footprints, shaft);
     const entryTip = shaft[0]!;
     const exitTip = shaft[shaft.length - 1]!;
 
@@ -1826,8 +2840,16 @@ export function appendVerticalTubeSplices(args: {
       hop.elevFrom,
       entryTip,
       "entry",
+      rings,
+      doorPointsForStorey(footprints, segments[hop.segFrom]!.storeyId),
     );
-    pushTubeSegment(out, entry, "floor", liftOpts);
+    pushTubeSegment(
+      out,
+      entry,
+      "floor",
+      liftOpts,
+      doorPointsForStorey(footprints, segments[hop.segFrom]!.storeyId),
+    );
     pushTubeSegment(out, shaft, "stair", liftOpts);
 
     const exit: WalkSample[] = [];
@@ -1837,8 +2859,16 @@ export function appendVerticalTubeSplices(args: {
       lastHop.elevTo,
       exitTip,
       "exit",
+      rings,
+      doorPointsForStorey(footprints, segments[lastHop.segTo]!.storeyId),
     );
-    pushTubeSegment(out, exit, "floor", liftOpts);
+    pushTubeSegment(
+      out,
+      exit,
+      "floor",
+      liftOpts,
+      doorPointsForStorey(footprints, segments[lastHop.segTo]!.storeyId),
+    );
 
     consumed.add(hop.segFrom);
     consumed.add(lastHop.segTo);
@@ -1948,7 +2978,7 @@ export function buildNavmeshRouteTubePolylines(args: {
   footprints: FootprintsDocument | null;
   modelBounds?: ThreeAabb | null;
   coordInverse?: Mat4Elements | null;
-  /** Landing between flights is an A* walk on this graph. */
+  /** Unused by the landing thread. Accepted so existing callers keep compiling. */
   graph?: ConnectivityGraph | null;
 }): RouteTubeSegment[] | null {
   const {

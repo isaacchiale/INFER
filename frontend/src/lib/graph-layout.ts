@@ -85,6 +85,112 @@ export function deriveStoreyBands(
   return bands;
 }
 
+/** Above this many rooms the open graph draws one level, the one the plan shows. */
+export const LEVEL_GRAPH_ROOM_LIMIT = 500;
+
+export function spaceCount(graph: ConnectivityGraph): number {
+  let n = 0;
+  for (const node of graph.nodes) if (node.kind === "space") n += 1;
+  return n;
+}
+
+/** `levelhop/{stairId}/{storeyId}` — stair ids are `stair:…` and contain no slash. */
+export function levelHopId(stairId: string, storeyId: string): string {
+  return `levelhop/${stairId}/${storeyId}`;
+}
+
+export function levelHopStoreyId(id: string): string | null {
+  if (!id.startsWith("levelhop/")) return null;
+  const slash = id.lastIndexOf("/");
+  if (slash < "levelhop/".length) return null;
+  return id.slice(slash + 1);
+}
+
+export type LevelHop = {
+  id: string;
+  stairId: string;
+  storeyId: string;
+  label: string;
+};
+
+function hopPrefix(hereElev: number, thereElev: number): string {
+  if (thereElev > hereElev + 0.05) return "↑ ";
+  if (thereElev < hereElev - 0.05) return "↓ ";
+  return "";
+}
+
+/**
+ * Rooms on `storeyId`, the doors and stairs that touch them, and a hop chip
+ * for each other level a stair reaches. The other level's rooms stay out of
+ * the canvas. Clicking a chip is the caller's job (`levelHopStoreyId`).
+ */
+export function graphScopedToLevel(
+  graph: ConnectivityGraph,
+  storeyId: string,
+  bands: StoreyBand[],
+): { graph: ConnectivityGraph; hops: LevelHop[] } {
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const keepSpaces = new Set<string>();
+  for (const node of graph.nodes) {
+    if (node.kind === "space" && node.storey_global_id === storeyId) keepSpaces.add(node.id);
+  }
+
+  const adj = new Map<string, string[]>();
+  const link = (from: string, to: string) => {
+    const list = adj.get(from);
+    if (list) list.push(to);
+    else adj.set(from, [to]);
+  };
+  for (const edge of graph.edges) {
+    link(edge.source, edge.target);
+    link(edge.target, edge.source);
+  }
+
+  const keep = new Set(keepSpaces);
+  for (const node of graph.nodes) {
+    if (node.kind !== "door") continue;
+    const touch = (adj.get(node.id) ?? []).some((id) => keepSpaces.has(id));
+    if (touch || node.storey_global_id === storeyId) keep.add(node.id);
+  }
+
+  const hereElev = bands.find((b) => b.id === storeyId)?.elevation ?? 0;
+  const hops: LevelHop[] = [];
+  const seenHop = new Set<string>();
+  for (const node of graph.nodes) {
+    if (node.kind !== "stair" && node.kind !== "lift") continue;
+    const others = adj.get(node.id) ?? [];
+    const touchesHere =
+      others.some((id) => keepSpaces.has(id)) || node.storey_global_id === storeyId;
+    if (!touchesHere) continue;
+    keep.add(node.id);
+    for (const otherId of others) {
+      const other = nodeById.get(otherId);
+      if (!other || other.kind !== "space" || !other.storey_global_id) continue;
+      if (other.storey_global_id === storeyId) continue;
+      const id = levelHopId(node.id, other.storey_global_id);
+      if (seenHop.has(id)) continue;
+      seenHop.add(id);
+      const band = bands.find((b) => b.id === other.storey_global_id);
+      const name = band?.label || other.storey_global_id.slice(0, 8);
+      hops.push({
+        id,
+        stairId: node.id,
+        storeyId: other.storey_global_id,
+        label: `${hopPrefix(hereElev, band?.elevation ?? hereElev)}${name}`,
+      });
+    }
+  }
+
+  return {
+    graph: {
+      ...graph,
+      nodes: graph.nodes.filter((n) => keep.has(n.id)),
+      edges: graph.edges.filter((e) => keep.has(e.source) && keep.has(e.target)),
+    },
+    hops,
+  };
+}
+
 export type DisplayGraph = {
   nodes: GraphNode[];
   edges: Array<GraphEdge & { collapsed?: boolean }>;
@@ -273,7 +379,7 @@ export function blockedEdgeIdsFromExclusions(
 
 export type LayoutNode = {
   id: string;
-  kind: "label" | "space" | "stair" | "lift";
+  kind: "label" | "space" | "stair" | "lift" | "hop";
   label: string;
   x: number;
   y: number;
@@ -281,6 +387,11 @@ export type LayoutNode = {
   h: number;
   /** Geometry rules: candidate nested parent (red circle in viewer). */
   nestedParent?: boolean;
+  /**
+   * Old nested rule: at least one contained child, but those children cover
+   * less than half the parent (orange circle). Current nested parents stay red.
+   */
+  legacyNested?: boolean;
   /** Temporarily removed from the live network (parked in the right-hand grid). */
   excluded?: boolean;
 };
@@ -307,17 +418,7 @@ export type GraphLayout = {
   cellH: number;
 };
 
-/** Stable 0..1 from id — keeps force seeds deterministic across reloads. */
-function hash01(s: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) / 4294967296;
-}
-
-/** Connected components over undirected edges (nodes with no edges are singleton comps). */
+/** Connected components over undirected edges (nodes with no edges are singletons). */
 function connectedComponents(
   nodeIds: string[],
   edges: Array<{ source: string; target: string }>,
@@ -350,9 +451,18 @@ function connectedComponents(
     comp.sort((a, b) => a.localeCompare(b));
     comps.push(comp);
   }
-  // Largest components first, then isolates — keeps the main cluster on the left.
   comps.sort((a, b) => b.length - a.length || a[0]!.localeCompare(b[0]!));
   return comps;
+}
+
+/** Stable 0..1 from id — keeps force seeds deterministic across reloads. */
+function hash01(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967296;
 }
 
 /** Minimum clear air between node bounding-box edges (layout units ≈ px at 1:1). */
@@ -480,8 +590,9 @@ function forceLayoutComponent(
       fy[j]! -= uy;
     }
 
-    // Gravity toward cluster origin — softer than before so min-gap can win.
-    const gravity = 0.02 + 0.03 * cooling;
+    // Pull toward the group's own centre so a wide group fills in above
+    // and below. The links still decide who sits next to whom.
+    const gravity = 0.07 + 0.06 * cooling;
     for (let i = 0; i < n; i++) {
       fx[i]! -= pos[i]!.x * gravity;
       fy[i]! -= pos[i]!.y * gravity;
@@ -505,37 +616,367 @@ function forceLayoutComponent(
   return out;
 }
 
-function componentBBox(local: Map<string, { x: number; y: number }>, ids: string[]) {
-  const halfW = LAYOUT_NODE_W / 2;
-  const halfH = LAYOUT_NODE_H / 2;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const id of ids) {
-    const p = local.get(id)!;
-    minX = Math.min(minX, p.x - halfW);
-    minY = Math.min(minY, p.y - halfH);
-    maxX = Math.max(maxX, p.x + halfW);
-    maxY = Math.max(maxY, p.y + halfH);
+/** 1 when every direction around the floor reaches a similar radius. */
+function floorRoundness(members: Array<{ x: number; y: number }>): number {
+  const n = members.length;
+  if (n < 4) return 1;
+  let cx = 0;
+  let cy = 0;
+  for (const p of members) {
+    cx += p.x;
+    cy += p.y;
   }
-  if (!Number.isFinite(minX)) {
-    return { minX: 0, minY: 0, maxX: LAYOUT_NODE_W, maxY: LAYOUT_NODE_H, w: LAYOUT_NODE_W, h: LAYOUT_NODE_H };
+  cx /= n;
+  cy /= n;
+  const sectors = 16;
+  const maxIn = new Array<number>(sectors).fill(0);
+  let maxR = 0;
+  for (const p of members) {
+    const x = p.x - cx;
+    const y = p.y - cy;
+    const rad = Math.hypot(x, y);
+    maxR = Math.max(maxR, rad);
+    const ang = Math.atan2(y, x);
+    const s = Math.floor(((ang + Math.PI) / (2 * Math.PI)) * sectors) % sectors;
+    maxIn[s] = Math.max(maxIn[s]!, rad);
   }
-  return { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY };
+  if (maxR < 1) return 1;
+  let covered = 0;
+  let minSide = Infinity;
+  for (const reach of maxIn) {
+    if (reach > maxR * 0.55) {
+      covered += 1;
+      minSide = Math.min(minSide, reach);
+    }
+  }
+  const coverage = covered / sectors;
+  const even = minSide === Infinity ? 0 : minSide / maxR;
+  return Math.min(coverage, even);
 }
 
-/** Clear air between separate connected clusters on one storey. */
-const CLUSTER_GAP = LAYOUT_NODE_GAP_X * 1.35;
-/** How far outside the cluster hull isolates sit. */
-const ISOLATE_MARGIN = LAYOUT_NODE_W * 0.85 + LAYOUT_NODE_GAP_X * 0.5;
-/** Gap between room clusters and the stair/lift column on the right. */
+/**
+ * Settle this floor's rooms inside one circle. Springs keep linked rooms
+ * near each other. The wall is what makes the outline round.
+ */
+function relaxFloorIntoCircle(
+  members: Array<{ id: string; x: number; y: number }>,
+  edges: Array<{ source: string; target: string }>,
+): void {
+  const n = members.length;
+  if (n < 4) return;
+  const minSep = LAYOUT_NODE_W + LAYOUT_MIN_EDGE_GAP;
+  const outer = Math.max(minSep * 1.15, minSep * 0.58 * Math.sqrt(n));
+  let cx = 0;
+  let cy = 0;
+  for (const p of members) {
+    cx += p.x;
+    cy += p.y;
+  }
+  cx /= n;
+  cy /= n;
+  for (const p of members) {
+    p.x -= cx;
+    p.y -= cy;
+  }
+
+  const index = new Map(members.map((p, i) => [p.id, i]));
+  const localEdges = edges.filter((e) => index.has(e.source) && index.has(e.target));
+  const iterations = Math.min(90, 36 + n);
+  for (let iter = 0; iter < iterations; iter++) {
+    const fx = new Float64Array(n);
+    const fy = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = members[i]!.x - members[j]!.x;
+        let dy = members[i]!.y - members[j]!.y;
+        let dist = Math.hypot(dx, dy);
+        if (dist < 1e-6) {
+          dx = 1;
+          dy = 0.2;
+          dist = Math.hypot(dx, dy);
+        }
+        const overlap = dist < minSep ? ((minSep - dist) / dist) * 8 : 0;
+        const spread = ((minSep * minSep) / (dist * dist)) * 0.2;
+        const f = overlap + spread;
+        const ux = (dx / dist) * f;
+        const uy = (dy / dist) * f;
+        fx[i] = (fx[i] ?? 0) + ux;
+        fy[i] = (fy[i] ?? 0) + uy;
+        fx[j] = (fx[j] ?? 0) - ux;
+        fy[j] = (fy[j] ?? 0) - uy;
+      }
+    }
+    for (const e of localEdges) {
+      const i = index.get(e.source)!;
+      const j = index.get(e.target)!;
+      const dx = members[j]!.x - members[i]!.x;
+      const dy = members[j]!.y - members[i]!.y;
+      const dist = Math.hypot(dx, dy) || 0.01;
+      const f = ((dist - minSep) / minSep) * 0.32;
+      const ux = (dx / dist) * f;
+      const uy = (dy / dist) * f;
+      fx[i] = (fx[i] ?? 0) + ux;
+      fy[i] = (fy[i] ?? 0) + uy;
+      fx[j] = (fx[j] ?? 0) - ux;
+      fy[j] = (fy[j] ?? 0) - uy;
+    }
+    for (let i = 0; i < n; i++) {
+      fx[i] = (fx[i] ?? 0) - members[i]!.x * 0.035;
+      fy[i] = (fy[i] ?? 0) - members[i]!.y * 0.035;
+      let dx = fx[i] ?? 0;
+      let dy = fy[i] ?? 0;
+      const mag = Math.hypot(dx, dy);
+      if (mag > 16) {
+        dx = (dx / mag) * 16;
+        dy = (dy / mag) * 16;
+      }
+      members[i]!.x += dx;
+      members[i]!.y += dy;
+      const rad = Math.hypot(members[i]!.x, members[i]!.y);
+      if (rad > outer) {
+        members[i]!.x *= outer / rad;
+        members[i]!.y *= outer / rad;
+      }
+    }
+  }
+  for (let pass = 0; pass < 4; pass++) {
+    enforceMinCenterSeparation(members, minSep, 16);
+    for (const p of members) {
+      const rad = Math.hypot(p.x, p.y);
+      if (rad > outer) {
+        p.x *= outer / rad;
+        p.y *= outer / rad;
+      }
+    }
+  }
+}
+
+/** A small floor is settled into a circle when its rooms do not already form one.
+ *  A large floor keeps the circle pack. The settle pulls a big cloud into the
+ *  middle and stacks rooms, which is what broke LOWZONE level 4. */
+function roundFloorIntoCircle(
+  out: Map<string, { x: number; y: number }>,
+  edges: Array<{ source: string; target: string }>,
+): void {
+  const members = [...out.entries()].map(([id, p]) => ({ id, x: p.x, y: p.y }));
+  if (members.length < 4 || members.length > 80) return;
+  if (floorRoundness(members) >= 0.78) return;
+  relaxFloorIntoCircle(members, edges);
+  for (const p of members) out.set(p.id, { x: p.x, y: p.y });
+}
+
+/** Hairline between the outermost room of one group and the next. */
+const BODY_GAP = 8;
+/** Gap between the room cloud and the stair/lift column on the right. */
 const PORTAL_COLUMN_GAP = LAYOUT_NODE_GAP_X * 1.25;
 
+type LayoutBody = {
+  id: string;
+  /** Radius of the circle that contains every room in the group. */
+  r: number;
+  /** Room count. A large cluster barely moves; a single room is pushed to its edge. */
+  mass: number;
+  members: Array<{ id: string; x: number; y: number }>;
+};
+
+type PlacedBody = LayoutBody & { x: number; y: number };
+
+/** True when two circles would sit on top of each other. */
+function circlesCollide(
+  a: { r: number },
+  ax: number,
+  ay: number,
+  b: { r: number; x: number; y: number },
+): boolean {
+  return Math.hypot(ax - b.x, ay - b.y) < a.r + b.r + BODY_GAP;
+}
+
+function clampToDisk(p: PlacedBody, diskR: number): void {
+  const limit = Math.max(0, diskR - p.r);
+  const dist = Math.hypot(p.x, p.y);
+  if (dist > limit && dist > 1e-8) {
+    p.x *= limit / dist;
+    p.y *= limit / dist;
+  }
+}
+
 /**
- * Force-layout connected clusters (with gravity), pack them so they never
- * intersect, then sit isolates on a ring around the cluster hull — not inside.
+ * Next circle along the open side of the anchor. The innermost free ring is
+ * filled first, and each circle takes the most open angle on that ring, so
+ * pairs and single rooms share the top, the bottom, and the far side.
  */
+function spotBesideAnchor(
+  p: PlacedBody,
+  anchor: PlacedBody,
+  placed: PlacedBody[],
+  diskR: number,
+): { x: number; y: number } | null {
+  const minDist = anchor.r + p.r + BODY_GAP;
+  const sweep0 = 0.4;
+  const sweep1 = Math.PI * 2 - 0.4;
+  for (let dist = minDist; dist <= diskR + anchor.r; dist += 12) {
+    const angleSteps = Math.max(28, Math.min(64, Math.ceil(dist / 18)));
+    let best: { x: number; y: number; score: number } | null = null;
+    for (let s = 0; s < angleSteps; s++) {
+      const ang = sweep0 + ((s + 0.5) * (sweep1 - sweep0)) / angleSteps;
+      const x = anchor.x + Math.cos(ang) * dist;
+      const y = anchor.y + Math.sin(ang) * dist;
+      const outside = Math.hypot(x, y) + p.r > diskR - 0.5;
+      // A small floor's circle is only a little larger than the main group, so
+      // the first ring sits just outside that circle. Keep those rooms on the
+      // open side, touching the group, instead of pushing them further out.
+      const openSide = ang >= Math.PI / 2 - 0.25 && ang <= (3 * Math.PI) / 2 + 0.25;
+      if (outside && !(dist <= minDist + 1 && openSide)) continue;
+      if (circlesCollide(p, x, y, anchor)) continue;
+      let nearest = Infinity;
+      let blocked = false;
+      for (const q of placed) {
+        const gap = Math.hypot(x - q.x, y - q.y);
+        if (gap < p.r + q.r + BODY_GAP) {
+          blocked = true;
+          break;
+        }
+        nearest = Math.min(nearest, gap - q.r);
+      }
+      if (blocked) continue;
+      if (!best || nearest > best.score) best = { x, y, score: nearest };
+    }
+    if (best) return { x: best.x, y: best.y };
+  }
+  return null;
+}
+
+/**
+ * One filled circle. The largest group sits on the right. Smaller groups and
+ * unlinked rooms are mixed around the rest of that circle.
+ */
+function packFilledCircle(pos: PlacedBody[]): void {
+  if (pos.length < 2) return;
+  let anchor = pos[0]!;
+  for (const p of pos) if (p.mass > anchor.mass) anchor = p;
+  let sumR2 = 0;
+  let maxR = 0;
+  for (const p of pos) {
+    const r = p.r + BODY_GAP / 2;
+    sumR2 += r * r;
+    maxR = Math.max(maxR, p.r);
+  }
+  let diskR = Math.max(maxR, Math.sqrt(sumR2 / 0.82));
+
+  const rest = pos.filter((p) => p !== anchor);
+  rest.sort((a, b) => b.mass - a.mass || a.id.localeCompare(b.id));
+  const mixed: PlacedBody[] = [];
+  for (let i = 0, j = rest.length - 1; i <= j; ) {
+    mixed.push(rest[i]!);
+    i += 1;
+    if (i <= j) {
+      mixed.push(rest[j]!);
+      j -= 1;
+    }
+  }
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const limit = Math.max(0, diskR - anchor.r);
+    anchor.x = limit;
+    anchor.y = 0;
+    const placed: PlacedBody[] = [];
+    let fitted = true;
+    for (const p of mixed) {
+      const spot = spotBesideAnchor(p, anchor, placed, diskR);
+      if (!spot) {
+        fitted = false;
+        break;
+      }
+      p.x = spot.x;
+      p.y = spot.y;
+      placed.push(p);
+    }
+    if (fitted) return;
+    diskR *= 1.05;
+  }
+}
+
+/**
+ * The largest group sits on the right of one circle. Smaller groups and
+ * unlinked rooms are mixed through the rest of that circle.
+ */
+function forceLayoutBodies(bodies: LayoutBody[]): Map<string, { x: number; y: number }> {
+  const n = bodies.length;
+  const out = new Map<string, { x: number; y: number }>();
+  if (n === 0) return out;
+  if (n === 1) {
+    out.set(bodies[0]!.id, { x: 0, y: 0 });
+    return out;
+  }
+
+  const pos = bodies.map((body) => ({ ...body, x: 0, y: 0 }));
+  packFilledCircle(pos);
+  for (const p of pos) out.set(p.id, { x: p.x, y: p.y });
+  return out;
+}
+
+/**
+ * Each connected group of two or more rooms is its own spring layout.
+ * The largest group sits on the right of one circle. Smaller groups and
+ * unlinked rooms are mixed through the rest of that circle. Stairs stay
+ * in a column and are not part of either layout.
+ */
+function forceLayoutStorey(
+  nodeIds: string[],
+  edges: Array<{ source: string; target: string }>,
+): Map<string, { x: number; y: number }> {
+  const out = new Map<string, { x: number; y: number }>();
+  if (!nodeIds.length) return out;
+
+  const bodies: LayoutBody[] = [];
+  for (const ids of connectedComponents(nodeIds, edges)) {
+    if (ids.length < 2) {
+      const id = ids[0]!;
+      bodies.push({
+        id,
+        r: LAYOUT_NODE_W / 2,
+        mass: 1,
+        members: [{ id, x: 0, y: 0 }],
+      });
+      continue;
+    }
+    const local = forceLayoutComponent(ids, edges);
+    let cx = 0;
+    let cy = 0;
+    for (const id of ids) {
+      const p = local.get(id)!;
+      cx += p.x;
+      cy += p.y;
+    }
+    cx /= ids.length;
+    cy /= ids.length;
+    let r = 0;
+    const members = ids.map((id) => {
+      const p = local.get(id)!;
+      const x = p.x - cx;
+      const y = p.y - cy;
+      r = Math.max(r, Math.hypot(x, y));
+      return { id, x, y };
+    });
+    bodies.push({
+      id: ids[0]!,
+      r: r + LAYOUT_NODE_W / 2,
+      mass: ids.length,
+      members,
+    });
+  }
+
+  const centers = forceLayoutBodies(bodies);
+  for (const body of bodies) {
+    const center = centers.get(body.id) ?? { x: 0, y: 0 };
+    for (const member of body.members) {
+      out.set(member.id, { x: center.x + member.x, y: center.y + member.y });
+    }
+  }
+  roundFloorIntoCircle(out, edges);
+  return out;
+}
+
 /**
  * One entry per storey membership. Exclusion and edge edits reuse it so a
  * right-click does not re-simulate every floor (LOWZONE is ~200 rooms ×
@@ -549,7 +990,7 @@ function cachedForceLayoutStorey(
   nodeIds: string[],
   edges: Array<{ source: string; target: string }>,
 ): Map<string, { x: number; y: number }> {
-  const key = `${modelId}\0${[...nodeIds].sort().join("\0")}`;
+  const key = `bodies-v15\0${modelId}\0${[...nodeIds].sort().join("\0")}`;
   const hit = storeyLayoutCache.get(key);
   if (hit) {
     storeyLayoutCache.delete(key);
@@ -566,109 +1007,69 @@ function cachedForceLayoutStorey(
   return local;
 }
 
-function forceLayoutStorey(
+/**
+ * Force layout for one floor's participating rooms. The cache key includes
+ * the springs, so dropping a room or a link is a new arrangement, and putting
+ * the same set back is instant.
+ */
+const REFLOW_CACHE_MAX = 32;
+const reflowCache = new Map<string, Map<string, { x: number; y: number }>>();
+
+export function layoutMemberEntries(
+  modelId: string,
   nodeIds: string[],
   edges: Array<{ source: string; target: string }>,
-): Map<string, { x: number; y: number }> {
-  const out = new Map<string, { x: number; y: number }>();
-  if (!nodeIds.length) return out;
-
-  const comps = connectedComponents(nodeIds, edges);
-  const clusters = comps.filter((c) => c.length >= 2);
-  const isolateIds = comps.filter((c) => c.length === 1).map((c) => c[0]!);
-
-  // No edges at all — small ring / grid of isolates only.
-  if (!clusters.length) {
-    const n = isolateIds.length;
-    if (n === 1) {
-      out.set(isolateIds[0]!, { x: 0, y: 0 });
-      return out;
-    }
-    const r = Math.max(LAYOUT_NODE_W + LAYOUT_NODE_GAP_X, 40 * Math.sqrt(n));
-    isolateIds.forEach((id, i) => {
-      const a = (2 * Math.PI * i) / n + hash01(id) * 0.2;
-      out.set(id, { x: Math.cos(a) * r, y: Math.sin(a) * r });
-    });
-    const ring = [...out.entries()].map(([id, p]) => ({ id, x: p.x, y: p.y }));
-    enforceMinCenterSeparation(ring, LAYOUT_NODE_W + LAYOUT_MIN_EDGE_GAP);
-    for (const p of ring) out.set(p.id, { x: p.x, y: p.y });
-    return out;
+): Array<[string, { x: number; y: number }]> {
+  const ids = [...nodeIds].sort();
+  const edgeKey = edges
+    .map((e) => (e.source < e.target ? `${e.source}\0${e.target}` : `${e.target}\0${e.source}`))
+    .sort()
+    .join("\n");
+  const key = `reflow-v1\0${modelId}\0${ids.join("\0")}\0${edgeKey}`;
+  const hit = reflowCache.get(key);
+  if (hit) {
+    reflowCache.delete(key);
+    reflowCache.set(key, hit);
+    return [...hit.entries()];
   }
-
-  let cursorX = 0;
-  let maxH = 0;
-  const placed: Array<{
-    ids: string[];
-    local: Map<string, { x: number; y: number }>;
-    bbox: ReturnType<typeof componentBBox>;
-    originX: number;
-  }> = [];
-
-  for (const ids of clusters) {
-    const local = forceLayoutComponent(ids, edges);
-    const bbox = componentBBox(local, ids);
-    placed.push({ ids, local, bbox, originX: cursorX });
-    cursorX += bbox.w + CLUSTER_GAP;
-    maxH = Math.max(maxH, bbox.h);
+  const local = forceLayoutStorey(ids, edges);
+  reflowCache.set(key, local);
+  while (reflowCache.size > REFLOW_CACHE_MAX) {
+    const oldest = reflowCache.keys().next().value;
+    if (oldest === undefined) break;
+    reflowCache.delete(oldest);
   }
+  return [...local.entries()];
+}
 
-  for (const block of placed) {
-    const yPad = (maxH - block.bbox.h) / 2;
-    for (const id of block.ids) {
-      const p = block.local.get(id)!;
-      out.set(id, {
-        x: p.x - block.bbox.minX + block.originX,
-        y: p.y - block.bbox.minY + yPad,
-      });
-    }
+/** One spring per remaining room pair. Disabled links and parked rooms drop out. */
+export function memberSprings(
+  edges: Array<{ id: string; source: string; target: string; vertical?: boolean }>,
+  active: ReadonlySet<string>,
+  excludedEdgeIds: ReadonlySet<string>,
+): Array<{ source: string; target: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ source: string; target: string }> = [];
+  for (const edge of edges) {
+    if (edge.vertical) continue;
+    if (!active.has(edge.source) || !active.has(edge.target)) continue;
+    if (excludedEdgeIds.has(edge.id)) continue;
+    const a = edge.source < edge.target ? edge.source : edge.target;
+    const b = edge.source < edge.target ? edge.target : edge.source;
+    const key = `${a}|${b}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ source: edge.source, target: edge.target });
   }
-
-  // Union hull of all clusters (centers already in `out`).
-  let uMinX = Infinity;
-  let uMinY = Infinity;
-  let uMaxX = -Infinity;
-  let uMaxY = -Infinity;
-  for (const block of placed) {
-    for (const id of block.ids) {
-      const p = out.get(id)!;
-      uMinX = Math.min(uMinX, p.x - LAYOUT_NODE_W / 2);
-      uMinY = Math.min(uMinY, p.y - LAYOUT_NODE_H / 2);
-      uMaxX = Math.max(uMaxX, p.x + LAYOUT_NODE_W / 2);
-      uMaxY = Math.max(uMaxY, p.y + LAYOUT_NODE_H / 2);
-    }
-  }
-  const cx = (uMinX + uMaxX) / 2;
-  const cy = (uMinY + uMaxY) / 2;
-  const rx = Math.max((uMaxX - uMinX) / 2 + ISOLATE_MARGIN, LAYOUT_NODE_W * 1.5);
-  const ry = Math.max((uMaxY - uMinY) / 2 + ISOLATE_MARGIN, LAYOUT_NODE_H * 1.5);
-
-  // Spread isolates around the outside; prefer right/bottom arc so they don't
-  // crowd the label gutter on the left when the band is later placed.
-  const nIso = isolateIds.length;
-  isolateIds.forEach((id, i) => {
-    // Start at ~-50° and sweep ~280° so the left label side stays clearer.
-    const t = nIso === 1 ? 0.15 : i / nIso;
-    const a = -Math.PI * 0.35 + t * Math.PI * 1.55 + (hash01(id) - 0.5) * 0.25;
-    out.set(id, {
-      x: cx + Math.cos(a) * rx,
-      y: cy + Math.sin(a) * ry,
-    });
-  });
-
-  // Final storey-wide hard gap (clusters + isolates) so nothing touches.
-  const allPos = [...out.entries()].map(([id, p]) => ({ id, x: p.x, y: p.y }));
-  enforceMinCenterSeparation(allPos, LAYOUT_NODE_W + LAYOUT_MIN_EDGE_GAP);
-  for (const p of allPos) out.set(p.id, { x: p.x, y: p.y });
-
   return out;
 }
 
 /**
  * Level-banded layout: each storey is force-directed; bands stack top→bottom
  * in elevation order with a fixed {@link LAYOUT_BAND_GAP} between levels.
- * Removed nodes stay where they are and draw dashed — moving them out and
- * re-simulating the floor made every click rebuild the whole building.
- * Excluded edges stay in the layout (dashed) so node positions do not jump.
+ * Removed nodes stay in this sim so opening the graph can reuse the cached
+ * arrangement. The viewer slides them into the side grid itself, and Live
+ * recomputes the floor without them off the main thread.
  */
 export function buildGraphLayout(
   graph: ConnectivityGraph,
@@ -696,42 +1097,83 @@ export function buildGraphLayout(
   const cellW = LAYOUT_NODE_W + LAYOUT_NODE_GAP_X;
   const cellH = LAYOUT_NODE_H + LAYOUT_NODE_GAP_Y;
 
-  // Intra-storey edges only — vertical links don't pull rooms across floors.
-  // Excluded endpoints stay in the sim input so a later removal hits the
-  // position cache instead of re-running every storey.
-  const undirectedIntra: Array<{ source: string; target: string }> = [];
-  const seenIntra = new Set<string>();
+  // Room links only. Stair edges are vertical and the stairs themselves
+  // are stacked on the right, so they must not pull rooms across the floor.
+  // Excluded endpoints stay in the sim so a later removal hits the cache.
+  const layoutEdges: Array<{ source: string; target: string }> = [];
+  const seenEdge = new Set<string>();
   for (const edge of display.edges) {
     if (edge.kind === "vertical") continue;
     const a = edge.source < edge.target ? edge.source : edge.target;
     const b = edge.source < edge.target ? edge.target : edge.source;
     const key = `${a}|${b}`;
-    if (seenIntra.has(key)) continue;
-    seenIntra.add(key);
-    undirectedIntra.push({ source: edge.source, target: edge.target });
+    if (seenEdge.has(key)) continue;
+    seenEdge.add(key);
+    layoutEdges.push({ source: edge.source, target: edge.target });
+  }
+
+  const spaceById = new Map(
+    display.nodes.filter((n) => n.kind === "space").map((n) => [n.id, n]),
+  );
+  const portalsByBand = new Map<number, GraphNode[]>();
+  for (const portal of display.nodes) {
+    if (portal.kind !== "stair" && portal.kind !== "lift") continue;
+    let bandIdx: number | null = null;
+    const raw = portal.storey_global_id;
+    if (raw && bandIndex.has(raw)) {
+      bandIdx = bandIndex.get(raw)!;
+    } else {
+      let bestElev = -Infinity;
+      for (const edge of display.edges) {
+        const otherId =
+          edge.source === portal.id ? edge.target : edge.target === portal.id ? edge.source : null;
+        if (!otherId) continue;
+        const space = spaceById.get(otherId);
+        if (!space) continue;
+        const key = space.storey_global_id ?? "__none__";
+        const idx = bandIndex.get(key) ?? bandIndex.get("__none__");
+        if (idx == null) continue;
+        const elev = bands[idx]?.elevation ?? -idx;
+        if (elev > bestElev) {
+          bestElev = elev;
+          bandIdx = idx;
+        }
+      }
+    }
+    if (bandIdx == null) bandIdx = Math.max(0, bands.length - 1);
+    const list = portalsByBand.get(bandIdx) ?? [];
+    list.push(portal);
+    portalsByBand.set(bandIdx, list);
+  }
+  for (const list of portalsByBand.values()) {
+    list.sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
   }
 
   type BandPack = {
     band: StoreyBand;
     height: number;
-    /** Max right edge of room nodes in band-local coords (top-left system). */
+    /** Right edge of room nodes in band-local coordinates. */
     contentRight: number;
     placements: Array<{ node: GraphNode; x: number; y: number }>;
   };
 
-  const packs: BandPack[] = bands.map((band) => {
+  const packs: BandPack[] = bands.map((band, bandIdx) => {
     const siblings = spacesByStorey.get(band.id) ?? [];
+    const stairCount = portalsByBand.get(bandIdx)?.length ?? 0;
+    const stackGap = 12;
+    const stackH =
+      stairCount * LAYOUT_PORTAL_H + Math.max(0, stairCount - 1) * stackGap;
     if (!siblings.length) {
       return {
         band,
-        height: LAYOUT_TOP_PAD + cellH + LAYOUT_BOTTOM_PAD,
+        height: Math.max(LAYOUT_TOP_PAD + cellH + LAYOUT_BOTTOM_PAD, stackH + 32),
         contentRight: 0,
         placements: [],
       };
     }
 
     const ids = siblings.map((s) => s.id);
-    const local = cachedForceLayoutStorey(graph.model_id, ids, undirectedIntra);
+    const local = cachedForceLayoutStorey(graph.model_id, ids, layoutEdges);
 
     let minX = Infinity;
     let minY = Infinity;
@@ -751,7 +1193,7 @@ export function buildGraphLayout(
     maxX += halfW;
     maxY += halfH;
 
-    const contentH = Math.max(maxY - minY, LAYOUT_NODE_H);
+    const contentH = Math.max(maxY - minY, LAYOUT_NODE_H, stackH);
     const top = siblings.length <= 2 ? 36 : LAYOUT_TOP_PAD;
     const bottom = siblings.length <= 2 ? 28 : LAYOUT_BOTTOM_PAD;
     const height = top + contentH + bottom;
@@ -764,7 +1206,6 @@ export function buildGraphLayout(
         y: p.y - halfH - minY + top,
       };
     });
-
     const contentRight = Math.max(0, ...placements.map((p) => p.x + LAYOUT_NODE_W));
 
     return { band, height, contentRight, placements };
@@ -777,7 +1218,6 @@ export function buildGraphLayout(
     yCursor += pack.height + LAYOUT_BAND_GAP;
   });
 
-  // Shared right column past the widest storey cluster so stairs never sit on labels.
   const maxClusterRight =
     LAYOUT_GUTTER_X + Math.max(LAYOUT_NODE_W * 2, ...packs.map((p) => p.contentRight));
   const portalColumnX = maxClusterRight + PORTAL_COLUMN_GAP;
@@ -808,54 +1248,11 @@ export function buildGraphLayout(
         excluded: excludedIds.has(node.id),
       });
     }
-  });
 
-  // Stair / lift portals: right of every level's clusters (never over Level labels).
-  const spaceById = new Map(display.nodes.filter((n) => n.kind === "space").map((n) => [n.id, n]));
-  const portals = display.nodes.filter(
-    (n) => n.kind === "stair" || n.kind === "lift",
-  );
-  const portalsByBand = new Map<number, GraphNode[]>();
-
-  for (const portal of portals) {
-    let bandIdx: number | null = null;
-    const raw = portal.storey_global_id;
-    if (raw && bandIndex.has(raw)) {
-      bandIdx = bandIndex.get(raw)!;
-    } else {
-      // Prefer the highest connected storey (top of stack); else last band.
-      let bestElev = -Infinity;
-      for (const edge of display.edges) {
-        const otherId =
-          edge.source === portal.id ? edge.target : edge.target === portal.id ? edge.source : null;
-        if (!otherId) continue;
-        const space = spaceById.get(otherId);
-        if (!space) continue;
-        const key = space.storey_global_id ?? "__none__";
-        const idx = bandIndex.get(key) ?? bandIndex.get("__none__");
-        if (idx == null) continue;
-        const elev = bands[idx]?.elevation ?? -idx;
-        if (elev > bestElev) {
-          bestElev = elev;
-          bandIdx = idx;
-        }
-      }
-    }
-    if (bandIdx == null) bandIdx = Math.max(0, bands.length - 1);
-    const list = portalsByBand.get(bandIdx) ?? [];
-    list.push(portal);
-    portalsByBand.set(bandIdx, list);
-  }
-
-  for (const [bandIdx, list] of portalsByBand) {
-    list.sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
-    const pack = packs[bandIdx];
-    const originY = bandOriginY[bandIdx] ?? 0;
-    const bandH = pack?.height ?? cellH;
+    const list = portalsByBand.get(i) ?? [];
     const stackGap = 12;
-    const totalStack =
-      list.length * LAYOUT_PORTAL_H + Math.max(0, list.length - 1) * stackGap;
-    let y = originY + Math.max(16, (bandH - totalStack) / 2);
+    const totalStack = list.length * LAYOUT_PORTAL_H + Math.max(0, list.length - 1) * stackGap;
+    let stairY = originY + Math.max(16, (pack.height - totalStack) / 2);
     for (const portal of list) {
       const raw = portal.name || portal.kind;
       nodes.push({
@@ -863,14 +1260,14 @@ export function buildGraphLayout(
         kind: portal.kind as "stair" | "lift",
         label: raw.length > 16 ? `${raw.slice(0, 14)}…` : raw,
         x: portalColumnX,
-        y,
+        y: stairY,
         w: LAYOUT_PORTAL_W,
         h: LAYOUT_PORTAL_H,
         excluded: excludedIds.has(portal.id),
       });
-      y += LAYOUT_PORTAL_H + stackGap;
+      stairY += LAYOUT_PORTAL_H + stackGap;
     }
-  }
+  });
 
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const edges: LayoutEdge[] = [];
@@ -909,6 +1306,183 @@ export function buildGraphLayout(
   return { nodes, edges, width: maxX, height: maxY, cellW, cellH };
 }
 
+const LEVEL_HOP_W = 96;
+const LEVEL_HOP_H = 36;
+const LEVEL_HOP_GAP = 28;
+
+/** Place one chip to the right of each stair, labelled with the other level. */
+export function withLevelHops(layout: GraphLayout, hops: LevelHop[]): GraphLayout {
+  if (!hops.length) return layout;
+  const nodes = layout.nodes.slice();
+  const edges = layout.edges.slice();
+  const byStair = new Map<string, LevelHop[]>();
+  for (const hop of hops) {
+    const list = byStair.get(hop.stairId) ?? [];
+    list.push(hop);
+    byStair.set(hop.stairId, list);
+  }
+  let width = layout.width;
+  let height = layout.height;
+  for (const [stairId, list] of byStair) {
+    const stair = nodes.find((n) => n.id === stairId);
+    if (!stair) continue;
+    list.forEach((hop, i) => {
+      const label = hop.label.length > 18 ? `${hop.label.slice(0, 16)}…` : hop.label;
+      const x = stair.x + stair.w + LEVEL_HOP_GAP;
+      const y = stair.y + i * (LEVEL_HOP_H + 8);
+      nodes.push({
+        id: hop.id,
+        kind: "hop",
+        label,
+        x,
+        y,
+        w: LEVEL_HOP_W,
+        h: LEVEL_HOP_H,
+      });
+      edges.push({
+        id: `link:${hop.id}`,
+        source: stairId,
+        target: hop.id,
+        vertical: true,
+        inferred: true,
+        heal: "stair",
+      });
+      width = Math.max(width, x + LEVEL_HOP_W + 24);
+      height = Math.max(height, y + LEVEL_HOP_H + 24);
+    });
+  }
+  return { ...layout, nodes, edges, width, height };
+}
+
+/** Rooms per column in the right-hand grid of removed nodes. */
+export const PARKED_GRID_ROWS = 12;
+const PARKED_GRID_GAP_X = 16;
+const PARKED_GRID_GAP_Y = 12;
+const PARKED_GRID_MARGIN = 28;
+
+function bandTop(siblingCount: number): number {
+  return siblingCount <= 2 ? 36 : LAYOUT_TOP_PAD;
+}
+
+/** Band origin used when this floor was first placed, recovered from its rooms. */
+export function floorOriginY(roomTopYs: number[], siblingCount: number): number {
+  if (!roomTopYs.length) return 0;
+  return Math.min(...roomTopYs) - bandTop(siblingCount);
+}
+
+/**
+ * Turn one floor's force-layout centres into the same top-left coordinates
+ * `buildGraphLayout` uses, anchored to that floor's band.
+ */
+export function placedMemberTopLefts(
+  local: Array<[string, { x: number; y: number }]>,
+  originY: number,
+  siblingCount: number,
+): Array<{ id: string; x: number; y: number }> {
+  if (!local.length) return [];
+  const halfW = LAYOUT_NODE_W / 2;
+  const halfH = LAYOUT_NODE_H / 2;
+  let minX = Infinity;
+  let minY = Infinity;
+  for (const [, p] of local) {
+    minX = Math.min(minX, p.x);
+    minY = Math.min(minY, p.y);
+  }
+  minX -= halfW;
+  minY -= halfH;
+  const top = bandTop(siblingCount);
+  return local.map(([id, p]) => ({
+    id,
+    x: LAYOUT_GUTTER_X + (p.x - halfW - minX),
+    y: originY + (p.y - halfH - minY + top),
+  }));
+}
+
+export type ReflowBox = {
+  id: string;
+  kind: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  storeyId: string | null;
+};
+
+/**
+ * New centres for the rooms still in the sim, plus the stair column and the
+ * level chips that sit on it. Removed rooms are not in `local`.
+ */
+export function floorReflowCenters(opts: {
+  nodes: ReflowBox[];
+  storeyId: string;
+  parkedIds: ReadonlySet<string>;
+  local: Array<[string, { x: number; y: number }]>;
+  hops: Array<{ id: string; stairId: string }>;
+}): Array<{ id: string; x: number; y: number }> {
+  const onFloor = opts.nodes.filter((n) => n.kind === "space" && n.storeyId === opts.storeyId);
+  if (!onFloor.length || !opts.local.length) return [];
+  const originY = floorOriginY(
+    onFloor.map((n) => n.y),
+    onFloor.length,
+  );
+  const topLefts = placedMemberTopLefts(opts.local, originY, onFloor.length);
+  const byId = new Map(opts.nodes.map((n) => [n.id, n]));
+  const moves: Array<{ id: string; x: number; y: number }> = [];
+  let roomRight = 0;
+  for (const p of topLefts) {
+    const n = byId.get(p.id);
+    const w = n?.w ?? LAYOUT_NODE_W;
+    const h = n?.h ?? LAYOUT_NODE_H;
+    moves.push({ id: p.id, x: p.x + w / 2, y: p.y + h / 2 });
+    roomRight = Math.max(roomRight, p.x + w);
+  }
+  const minY = Math.min(...onFloor.map((n) => n.y));
+  const maxY = Math.max(...onFloor.map((n) => n.y + n.h));
+  const stairX = roomRight + PORTAL_COLUMN_GAP;
+  const stairIds = new Set<string>();
+  for (const n of opts.nodes) {
+    if (n.kind !== "stair" && n.kind !== "lift") continue;
+    if (opts.parkedIds.has(n.id)) continue;
+    if (n.y + n.h < minY - 8 || n.y > maxY + 8) continue;
+    stairIds.add(n.id);
+    moves.push({ id: n.id, x: stairX + n.w / 2, y: n.y + n.h / 2 });
+  }
+  for (const hop of opts.hops) {
+    if (!stairIds.has(hop.stairId)) continue;
+    const stair = byId.get(hop.stairId);
+    const node = byId.get(hop.id);
+    if (!stair || !node) continue;
+    const x = stairX + stair.w + LEVEL_HOP_GAP;
+    moves.push({ id: hop.id, x: x + node.w / 2, y: node.y + node.h / 2 });
+  }
+  return moves;
+}
+
+/** Stack removed rooms in a grid to the right of everything still in the circle. */
+export function rightHandGrid(
+  occupied: Array<{ x: number; y: number; w: number; h: number }>,
+  parked: Array<{ id: string; label: string; w: number; h: number }>,
+): Array<{ id: string; x: number; y: number }> {
+  if (!parked.length) return [];
+  let right = 0;
+  let top = Infinity;
+  for (const n of occupied) {
+    right = Math.max(right, n.x + n.w);
+    top = Math.min(top, n.y);
+  }
+  if (!Number.isFinite(top)) top = LAYOUT_TOP_PAD;
+  const sorted = [...parked].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+  return sorted.map((node, i) => {
+    const col = Math.floor(i / PARKED_GRID_ROWS);
+    const row = i % PARKED_GRID_ROWS;
+    return {
+      id: node.id,
+      x: right + PARKED_GRID_MARGIN + col * (node.w + PARKED_GRID_GAP_X),
+      y: top + row * (node.h + PARKED_GRID_GAP_Y),
+    };
+  });
+}
+
 /** Cosmograph-inspired palette for Cytoscape (light / dark). */
 export type GraphThemePalette = {
   bg: string;
@@ -929,6 +1503,9 @@ export type GraphThemePalette = {
   /** Selected node fill (sky). */
   selectedFill: string;
   selectedLabel: string;
+  /** Rooms joined by the focused portal. */
+  attachedFill: string;
+  attachedLabel: string;
   ifcDoor: string;
   doorHeal: string;
   spaceHeal: string;
@@ -955,6 +1532,8 @@ export function graphPalette(theme: "light" | "dark"): GraphThemePalette {
       pathUnderlay: "#FFFFFF",
       selectedFill: LEGEND.selected,
       selectedLabel: "#0C4A6E",
+      attachedFill: LEGEND.portalAttached,
+      attachedLabel: "#3F3A00",
       ifcDoor: LEGEND.ifcDoor,
       doorHeal: LEGEND.doorHeal,
       spaceHeal: LEGEND.spaceHeal,
@@ -982,6 +1561,8 @@ export function graphPalette(theme: "light" | "dark"): GraphThemePalette {
     pathUnderlay: LEGEND.route,
     selectedFill: LEGEND.selectedFill,
     selectedLabel: "#0C4A6E",
+    attachedFill: LEGEND.portalAttached,
+    attachedLabel: "#3F3A00",
     ifcDoor: LEGEND.ifcDoor,
     doorHeal: LEGEND.doorHeal,
     spaceHeal: LEGEND.spaceHeal,

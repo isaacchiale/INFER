@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   applyMat4Point,
+  coordinationElevationMatchesStoreys,
   coordinatedToIfcPlan,
   ifcElevationFromThree,
   ifcPlanToThree,
@@ -266,5 +267,51 @@ describe("viewer-camera-pose", () => {
     const plan = threeToIfcPlanResolved(pts[0]!, null, delta);
     assert.ok(Math.abs(plan.x - 105) < 1e-4);
     assert.ok(Math.abs(plan.y - -8) < 1e-4);
+  });
+
+  it("trusts matrix height when only the pit and roof fall outside the storeys", () => {
+    // LOWZONE: survey XY, Z origin-shifted by the pit. Floor and roof probes
+    // miss every storey band; an interior sample does not. Raw Three Y of an
+    // eye on the 7th storey then falls in the 6th band.
+    const originZ = 3.9;
+    const inv = [
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      26250, originZ, -29770, 1,
+    ];
+    const bounds = {
+      minX: -40,
+      maxX: 40,
+      minY: 0,
+      maxY: 90,
+      minZ: -25,
+      maxZ: 25,
+    };
+    const footprints = { minX: 26213, maxX: 26291, minY: 29747, maxY: 29797 };
+    const elevs = [7.4, 7.45, 12.25, 15.05, 17.85, 20.65, 23.45, 26.25, 29.05, 87.85];
+    const storeys = elevs.map((elevation, i) => ({
+      global_id: `S${i}`,
+      elevation,
+    }));
+    const frame = resolveCoordAxisFrame(inv, bounds, footprints);
+    assert.equal(
+      coordinationElevationMatchesStoreys(inv, bounds, storeys, frame),
+      true,
+    );
+    for (const y of [bounds.minY, bounds.maxY]) {
+      const elev = threeToIfcPlanResolved({ x: 0, y, z: 0 }, inv, null, frame).elevation;
+      assert.equal(storeyIdForElevation(storeys, elev), null);
+    }
+    const eyeOn7th = 26.25 + 1.6;
+    const threeY = eyeOn7th - originZ;
+    const mapped = threeToIfcPlanResolved(
+      { x: 0, y: threeY, z: 0 },
+      inv,
+      null,
+      frame,
+    ).elevation;
+    assert.equal(storeyIdForElevation(storeys, mapped), "S7");
+    assert.equal(storeyIdForElevation(storeys, threeY), "S6");
   });
 });

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -20,6 +21,57 @@ from app.schemas.footprints import (
 from app.schemas.graph import ConnectivityGraph, GraphEdge, GraphNode
 
 logger = logging.getLogger(__name__)
+
+
+class RehealSuperseded(Exception):
+    """A newer live geometry reheal for this model has started."""
+
+
+_live_lock = threading.Lock()
+_live_gen: dict[str, int] = {}
+
+
+def note_live_reheal(model_id: str, client_gen: int) -> None:
+    """Record the newest live-reheal generation. Older work should stop."""
+    if client_gen <= 0:
+        return
+    with _live_lock:
+        if client_gen > _live_gen.get(model_id, 0):
+            _live_gen[model_id] = client_gen
+
+
+def _live_stop(model_id: str, client_gen: int) -> Callable[[], None]:
+    def stop() -> None:
+        if client_gen <= 0:
+            return
+        with _live_lock:
+            current = _live_gen.get(model_id, 0)
+        if current != client_gen:
+            raise RehealSuperseded()
+
+    return stop
+
+
+def assert_live_current(model_id: str, client_gen: int) -> None:
+    """Raise when a newer reheal has already taken over this model."""
+    _live_stop(model_id, client_gen)()
+
+
+# Bump when a heal would disagree with graphs already saved. 2: a door whose
+# point sits in the gross floor plate links the rooms on each side.
+GEOMETRY_HEAL_REVISION = 2
+
+
+def geometry_stamp_matches(
+    stamp: dict | None, revision: int, excluded_node_ids: set[str]
+) -> bool:
+    """True when the saved geometry file was built by this revision and removal list."""
+    if not stamp or stamp.get("revision") != revision:
+        return False
+    saved = stamp.get("excluded_node_ids") or []
+    if not isinstance(saved, list):
+        return False
+    return set(saved) == excluded_node_ids
 
 # Legacy clearance when a door has no facing normal (old footprints.json).
 DOOR_CLEARANCE_M = 1.0
@@ -1005,9 +1057,10 @@ def _pick_door_spaces_oriented(
     """
     Inflate-filter + ±normal raycast. At most two spaces (one per side).
 
-    Spaces that contain the door are hosts (always linked). Each ray then
-    looks for the first *further* hit (t > 0) so a door sitting inside room A
-    near corridor B still picks up B on the outward ray.
+    A space that contains the door is a host only when it does not also
+    contain the rooms the rays enter. Gross-floor plates contain the door
+    and both rooms; the rooms a few centimetres past the leaf are the sides.
+    A door sitting inside room A still keeps A and picks up corridor B.
     """
     if door.point is None or door.normal is None or not candidates:
         return []
@@ -1025,9 +1078,48 @@ def _pick_door_spaces_oriented(
     # Prefer smaller containing spaces first (nested child over parent).
     hosts.sort(key=lambda s: (_polygon_area(s.polygon), s.global_id))
 
+    def first_further(dx: float, dy: float) -> tuple[float, SpaceFootprint] | None:
+        best: tuple[float, SpaceFootprint] | None = None
+        for space in candidates:
+            t = _ray_enter_t(ox, oy, dx, dy, space.polygon)
+            # Strictly beyond the door: skip a polygon that already contains it.
+            if t is None or t <= 1e-6 or t > DOOR_RAY_MAX_M + 1e-9:
+                continue
+            if best is None or t < best[0] or (
+                abs(t - best[0]) <= 1e-9 and space.global_id < best[1].global_id
+            ):
+                best = (t, space)
+        return best
+
+    ray_hits: list[tuple[float, SpaceFootprint]] = []
+    ray_seen: set[str] = set()
+    for dx, dy in ((nx, ny), (-nx, -ny)):
+        hit = first_further(dx, dy)
+        if hit is None or hit[1].global_id in ray_seen:
+            continue
+        ray_seen.add(hit[1].global_id)
+        ray_hits.append(hit)
+    ray_hits.sort(key=lambda item: (item[0], item[1].global_id))
+
+    def contains_space(outer: SpaceFootprint, inner: SpaceFootprint) -> bool:
+        if len(inner.polygon) < 3:
+            return False
+        cx = sum(p.x for p in inner.polygon) / len(inner.polygon)
+        cy = sum(p.y for p in inner.polygon) / len(inner.polygon)
+        return _point_in_polygon(cx, cy, outer.polygon)
+
+    # A gross-floor polygon often contains the door point and both rooms.
+    # Taking those two containers used to skip the rooms a few centimetres
+    # past the leaf. A container that holds a room the ray actually enters
+    # is a shell, not a side of the door.
+    real_hosts = [
+        s for s in hosts
+        if not any(contains_space(s, hit) for _t, hit in ray_hits)
+    ]
+
     picked: list[SpaceFootprint] = []
     seen: set[str] = set()
-    for space in hosts:
+    for space in real_hosts:
         if space.global_id in seen:
             continue
         seen.add(space.global_id)
@@ -1035,29 +1127,15 @@ def _pick_door_spaces_oriented(
         if len(picked) >= 2:
             return picked
 
-    def first_further(dx: float, dy: float) -> SpaceFootprint | None:
-        best: tuple[float, SpaceFootprint] | None = None
-        for space in candidates:
-            if space.global_id in seen:
-                continue
-            t = _ray_enter_t(ox, oy, dx, dy, space.polygon)
-            # Strictly beyond the door: skip the host's t=0 hit.
-            if t is None or t <= 1e-6 or t > DOOR_RAY_MAX_M + 1e-9:
-                continue
-            if best is None or t < best[0] or (
-                abs(t - best[0]) <= 1e-9 and space.global_id < best[1].global_id
-            ):
-                best = (t, space)
-        return best[1] if best else None
-
-    for dx, dy in ((nx, ny), (-nx, -ny)):
-        if len(picked) >= 2:
-            break
-        hit = first_further(dx, dy)
-        if hit is None or hit.global_id in seen:
+    for _t, hit in ray_hits:
+        if hit.global_id in seen:
+            continue
+        if any(contains_space(host, hit) for host in picked):
             continue
         seen.add(hit.global_id)
         picked.append(hit)
+        if len(picked) >= 2:
+            return picked
 
     # Exterior / mid-gap door with no host: allow t=0 hits from the rays.
     if not picked:
@@ -1357,7 +1435,10 @@ def _footprint_contained(child: SpaceFootprint, parent: SpaceFootprint) -> bool:
     return _point_in_space_footprint(cx, cy, parent)
 
 
-def find_nested_parent_gids(footprints: FootprintsDocument) -> set[str]:
+def find_nested_parent_gids(
+    footprints: FootprintsDocument,
+    stop: Callable[[], None] | None = None,
+) -> set[str]:
     """
     Same-storey spaces whose contained children cover at least half the parent.
 
@@ -1372,6 +1453,8 @@ def find_nested_parent_gids(footprints: FootprintsDocument) -> set[str]:
     for group in by_storey.values():
         areas = {s.global_id: _polygon_area(s.polygon) for s in group}
         for parent in group:
+            if stop is not None:
+                stop()
             pa = areas[parent.global_id]
             if pa <= STAIR_INTERSECT_EPS:
                 continue
@@ -1392,9 +1475,11 @@ def find_nested_parent_gids(footprints: FootprintsDocument) -> set[str]:
 
 
 def _annotate_nested_parents(
-    nodes: list[GraphNode], footprints: FootprintsDocument
+    nodes: list[GraphNode],
+    footprints: FootprintsDocument,
+    stop: Callable[[], None] | None = None,
 ) -> list[GraphNode]:
-    parent_gids = find_nested_parent_gids(footprints)
+    parent_gids = find_nested_parent_gids(footprints, stop)
     if not parent_gids:
         return nodes
     out: list[GraphNode] = []
@@ -1441,6 +1526,65 @@ def _storeys_for_nodes(
     return out
 
 
+@dataclass
+class DoorHealDecision:
+    """Spaces a door heal looked at and the ones it links. ``skip`` says why none."""
+
+    rule: str
+    candidates: list[SpaceFootprint] = field(default_factory=list)
+    chosen: list[SpaceFootprint] = field(default_factory=list)
+    skip: str | None = None
+
+
+def door_heal_decision(
+    door: DoorPortal,
+    existing_space_ids: list[str],
+    storey_spaces: list[SpaceFootprint],
+    space_fp_by_gid: dict[str, SpaceFootprint],
+    space_aabbs: dict[str, tuple[float, float, float, float]] | None = None,
+) -> DoorHealDecision:
+    """The door↔space heal for one door, given the spaces it already links."""
+    oriented = door.normal is not None
+    rule = "oriented_ray" if oriented else "clearance_between"
+    if len(existing_space_ids) >= 2:
+        return DoorHealDecision(rule, skip="already_two_links")
+    if door.point is None:
+        return DoorHealDecision(rule, skip="no_door_point")
+
+    ifc_fp: SpaceFootprint | None = None
+    if len(existing_space_ids) == 1:
+        ifc_fp = space_fp_by_gid.get(existing_space_ids[0].removeprefix("space:"))
+        if ifc_fp is None:
+            return DoorHealDecision(rule, skip="linked_space_has_no_footprint")
+
+    if oriented:
+        candidates = _spaces_intersecting_inflated_door(
+            door, storey_spaces, space_aabbs=space_aabbs
+        )
+        if ifc_fp is not None:
+            partner = _pick_second_space_oriented(door, ifc_fp, candidates)
+            chosen = [partner] if partner is not None else []
+        else:
+            chosen = _pick_door_spaces_oriented(door, candidates)
+        return DoorHealDecision(rule, candidates, chosen)
+
+    px, py = door.point.x, door.point.y
+    door_pt = Point2D(x=px, y=py)
+    ranked: list[tuple[float, SpaceFootprint]] = []
+    for space in storey_spaces:
+        d = _dist_point_to_polygon(px, py, space.polygon)
+        if d > DOOR_CLEARANCE_M:
+            continue
+        ranked.append((d, space))
+    ranked.sort(key=lambda t: (t[0], t[1].global_id))
+    if ifc_fp is not None:
+        partner = _pick_second_space_for_ifc_door(door_pt, ifc_fp, ranked)
+        chosen = [partner] if partner is not None else []
+    else:
+        chosen = _pick_door_spaces(door_pt, ranked)
+    return DoorHealDecision(rule, [s for _, s in ranked], chosen)
+
+
 def build_geometry_graph(
     ifc_graph: ConnectivityGraph,
     footprints: FootprintsDocument,
@@ -1448,6 +1592,7 @@ def build_geometry_graph(
     excluded_node_ids: Iterable[str] | None = None,
     only_storeys: Iterable[str] | None = None,
     previous: ConnectivityGraph | None = None,
+    client_gen: int = 0,
 ) -> ConnectivityGraph:
     """
     Superset of the IFC graph: add door↔space, opening space↔space, and
@@ -1460,6 +1605,7 @@ def build_geometry_graph(
     from ``previous`` (or rebuilt in full if previous is missing).
     """
     excluded = _normalize_excluded_node_ids(excluded_node_ids)
+    stop = _live_stop(ifc_graph.model_id, client_gen)
     storey_filter = {s for s in (only_storeys or []) if s} or None
     if storey_filter is not None and previous is None:
         storey_filter = None
@@ -1573,6 +1719,7 @@ def build_geometry_graph(
 
     t_doors = time.perf_counter()
     for door in footprints.doors:
+        stop()
         door_id = f"door:{door.global_id}"
         if door_id not in node_by_id:
             continue
@@ -1584,49 +1731,15 @@ def build_geometry_graph(
             continue
 
         existing_space_ids = sorted(spaces_by_door.get(door_id, ()))
-        if len(existing_space_ids) >= 2:
-            continue
+        decision = door_heal_decision(
+            door,
+            existing_space_ids,
+            _storey_spaces_cached(door.storey_global_id),
+            space_fp_by_gid,
+            space_aabbs,
+        )
 
-        px, py = door.point.x, door.point.y
-        door_pt = Point2D(x=px, y=py)
-        storey_spaces = _storey_spaces_cached(door.storey_global_id)
-
-        to_add: list[SpaceFootprint] = []
-        if door.normal is not None:
-            candidates = _spaces_intersecting_inflated_door(
-                door, storey_spaces, space_aabbs=space_aabbs
-            )
-            if len(existing_space_ids) == 1:
-                ifc_gid = existing_space_ids[0].removeprefix("space:")
-                ifc_fp = space_fp_by_gid.get(ifc_gid)
-                if ifc_fp is None:
-                    continue
-                partner = _pick_second_space_oriented(door, ifc_fp, candidates)
-                if partner is not None:
-                    to_add = [partner]
-            else:
-                to_add = _pick_door_spaces_oriented(door, candidates)
-        else:
-            ranked: list[tuple[float, SpaceFootprint]] = []
-            for space in storey_spaces:
-                d = _dist_point_to_polygon(px, py, space.polygon)
-                if d > DOOR_CLEARANCE_M:
-                    continue
-                ranked.append((d, space))
-            ranked.sort(key=lambda t: (t[0], t[1].global_id))
-
-            if len(existing_space_ids) == 1:
-                ifc_gid = existing_space_ids[0].removeprefix("space:")
-                ifc_fp = space_fp_by_gid.get(ifc_gid)
-                if ifc_fp is None:
-                    continue
-                partner = _pick_second_space_for_ifc_door(door_pt, ifc_fp, ranked)
-                if partner is not None:
-                    to_add = [partner]
-            else:
-                to_add = _pick_door_spaces(door_pt, ranked)
-
-        for space in to_add:
+        for space in decision.chosen:
             space_id = f"space:{space.global_id}"
             if (door_id, space_id) in linked_door_spaces:
                 continue
@@ -1668,6 +1781,7 @@ def build_geometry_graph(
         doors_by_space=doors_by_space,
         excluded_node_ids=excluded,
         only_storeys=storey_filter,
+        stop=stop,
     )
     logger.info(
         "geometry heal space↔space done in %.1fs",
@@ -1685,6 +1799,7 @@ def build_geometry_graph(
         spaces_by_stair.setdefault(sid, set()).add(spid)
 
     for stair in stairs:
+        stop()
         stair_id = f"stair:{stair.global_id}"
         if stair_id not in node_by_id:
             continue
@@ -1760,7 +1875,8 @@ def build_geometry_graph(
     )
 
     t_nested = time.perf_counter()
-    annotated = _annotate_nested_parents(nodes, footprints)
+    stop()
+    annotated = _annotate_nested_parents(nodes, footprints, stop)
     logger.info(
         "geometry heal nested-parent annotate done in %.1fs",
         time.perf_counter() - t_nested,
@@ -1778,28 +1894,44 @@ def reheal_geometry_graph(
     footprints: FootprintsDocument,
     *,
     excluded_node_ids: Iterable[str] | None = None,
+    focus_node_ids: Iterable[str] | None = None,
     previous: ConnectivityGraph | None = None,
+    client_gen: int = 0,
+    full: bool = False,
 ) -> ConnectivityGraph:
     """
     Recalculate geometry healing for storeys touched by excluded nodes.
 
-    Other storeys keep their previous inferred edges. Does not persist.
+    Other storeys keep their previous inferred edges. The router writes the
+    returned graph back to the geometry file.
+
+    ``full`` rebuilds every storey. A new file and Re-extract use that.
+    ``focus_node_ids`` rebuilds those nodes' storeys without treating them
+    as removed, so putting the last room back does not rebuild the building.
     """
     excluded = _normalize_excluded_node_ids(excluded_node_ids)
-    if not excluded:
+    focus = _normalize_excluded_node_ids(focus_node_ids)
+    if full:
+        return build_geometry_graph(
+            ifc_graph,
+            footprints,
+            excluded_node_ids=excluded,
+            client_gen=client_gen,
+        )
+    storeys = _storeys_for_nodes(ifc_graph.nodes, excluded | focus)
+    if previous is not None:
+        storeys |= _storeys_for_nodes(previous.nodes, excluded | focus)
+    if not storeys:
         if previous is not None:
             return previous
-        return build_geometry_graph(ifc_graph, footprints)
-
-    storeys = _storeys_for_nodes(ifc_graph.nodes, excluded)
-    if previous is not None:
-        storeys |= _storeys_for_nodes(previous.nodes, excluded)
+        return build_geometry_graph(ifc_graph, footprints, client_gen=client_gen)
     return build_geometry_graph(
         ifc_graph,
         footprints,
         excluded_node_ids=excluded,
         only_storeys=storeys or None,
         previous=previous,
+        client_gen=client_gen,
     )
 
 
@@ -1850,6 +1982,7 @@ def _heal_space_space_interfaces(
     doors_by_space: dict[str, set[str]],
     excluded_node_ids: set[str] | None = None,
     only_storeys: set[str] | None = None,
+    stop: Callable[[], None] | None = None,
 ) -> None:
     """
     Infer walkable space↔space links from facing strips:
@@ -1928,6 +2061,8 @@ def _heal_space_space_interfaces(
             a_bbox = bbox_by_space.get(a.global_id)
             a_boundary, a_peri = arclen_by_gid[a.global_id]
             for b in group[i + 1 :]:
+                if stop is not None:
+                    stop()
                 a_id = f"space:{a.global_id}"
                 b_id = f"space:{b.global_id}"
                 lo, hi = (a_id, b_id) if a_id < b_id else (b_id, a_id)

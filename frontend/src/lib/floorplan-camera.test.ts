@@ -3,10 +3,13 @@ import { describe, it } from "node:test";
 import {
   cameraTransform,
   inPlanFrame,
+  nearestPortalWithin,
   normalizeRotation,
   panDeltaForRotationAt,
   panDeltaForZoomAt,
   planFrameFromCore,
+  portalCircleRadius,
+  cornerPolyline,
   smoothPolylinePathD,
   type Camera,
   type PlanView,
@@ -24,6 +27,25 @@ describe("planFrameFromCore", () => {
     assert.equal(inPlanFrame({ x: 26250, y: 29770 }, frame), true);
     assert.equal(inPlanFrame({ x: 26255387, y: 29788572 }, frame), false);
     assert.ok(frame.maxX - frame.minX < 5000);
+  });
+});
+
+describe("cornerPolyline", () => {
+  it("keeps the corner and drops the straight samples", () => {
+    const points = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 2, y: 0 },
+      { x: 3, y: 0 },
+      { x: 3, y: 1 },
+      { x: 3, y: 2 },
+      { x: 3, y: 3 },
+    ];
+    const corners = cornerPolyline(points);
+    assert.equal(corners.length, 3);
+    assert.deepEqual(corners[0], { x: 0, y: 0 });
+    assert.deepEqual(corners[1], { x: 3, y: 0 });
+    assert.deepEqual(corners[2], { x: 3, y: 3 });
   });
 });
 
@@ -301,5 +323,53 @@ describe("floorplan camera rotation", () => {
     const a = project(cam, pivot);
     const b = project(next, pivot);
     assert.ok(Math.hypot(a.x - b.x, a.y - b.y) < 1e-9);
+  });
+});
+
+describe("portalCircleRadius", () => {
+  const doors = new Map([
+    ["D", { segment: [{ x: 0, y: 0 }, { x: 0.9, y: 0 }] }],
+  ]);
+
+  it("sets a door circle's diameter to the leaf width", () => {
+    const r = portalCircleRadius(
+      { kind: "door", doorGlobalId: "D" },
+      doors,
+      2,
+    );
+    assert.equal(r, 0.45);
+  });
+
+  it("keeps a space heal at the shared size", () => {
+    const r = portalCircleRadius(
+      { kind: "space", doorGlobalId: null },
+      doors,
+      2,
+    );
+    assert.equal(r, 2);
+  });
+
+  it("falls back when a door has no measured leaf", () => {
+    const r = portalCircleRadius(
+      { kind: "exit", doorGlobalId: "missing" },
+      doors,
+      2,
+    );
+    assert.equal(r, 2);
+  });
+
+  it("hits the door whose circle contains the click", () => {
+    const portals = [
+      { id: "wide", kind: "door" as const, doorGlobalId: "D", point: { x: 0, y: 0 } },
+      { id: "heal", kind: "space" as const, doorGlobalId: null, point: { x: 1.2, y: 0 } },
+    ];
+    const hit = nearestPortalWithin(portals, { x: 0.4, y: 0 }, (p) =>
+      portalCircleRadius(p, doors, 0.3),
+    );
+    assert.equal(hit?.id, "wide");
+    const miss = nearestPortalWithin(portals, { x: 0.6, y: 0 }, (p) =>
+      portalCircleRadius(p, doors, 0.3),
+    );
+    assert.equal(miss, null);
   });
 });

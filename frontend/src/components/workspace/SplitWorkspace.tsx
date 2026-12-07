@@ -1,4 +1,13 @@
-import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  Component,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import {
   Panel,
   PanelGroup,
@@ -6,6 +15,7 @@ import {
 } from "react-resizable-panels";
 import { Box, GitFork, LayoutGrid, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useModelData } from "@/state/infer-store";
 import { GraphViewer } from "@/components/graph/GraphViewer";
 import { FloorplanViewer } from "@/components/floorplan/FloorplanViewer";
 import { ChatPopup } from "@/components/chat/ChatPopup";
@@ -83,6 +93,43 @@ function PaneChrome({
   );
 }
 
+/** A throw while drawing the graph used to unmount the whole workspace. */
+class GraphPaneBoundary extends Component<
+  { children: ReactNode },
+  { error: string | null }
+> {
+  state = { error: null as string | null };
+
+  static getDerivedStateFromError(err: unknown) {
+    return {
+      error: err instanceof Error ? err.message : "The graph viewer hit an error",
+    };
+  }
+
+  componentDidCatch(err: unknown, info: ErrorInfo) {
+    console.error(err, info.componentStack);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="grid h-full place-items-center px-6 text-center">
+        <div className="max-w-sm">
+          <p className="text-sm font-medium">The graph viewer stopped</p>
+          <p className="mt-1 text-xs text-muted-foreground">{this.state.error}</p>
+          <button
+            type="button"
+            className="mt-3 rounded-md border border-border px-2.5 py-1 text-xs text-foreground hover:bg-muted"
+            onClick={() => this.setState({ error: null })}
+          >
+            Try again
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
+
 function ResizeHandle() {
   return (
     <PanelResizeHandle
@@ -142,6 +189,7 @@ const PARKED_STYLE: CSSProperties = {
 };
 
 export function SplitWorkspace({ modelPane }: { modelPane: ReactNode }) {
+  const { setRecalcMode } = useModelData();
   // Graph Viewer starts closed — it's a power-user/debugging tool now that
   // Floorplan covers selection (Inspector handles soft-exclude). 3D +
   // Floorplan are the default working view; Graph is opt-in via the PANES row.
@@ -159,18 +207,32 @@ export function SplitWorkspace({ modelPane }: { modelPane: ReactNode }) {
   const floorHostRef = useRef<HTMLDivElement | null>(null);
   const graphHostRef = useRef<HTMLDivElement | null>(null);
 
+  // The slot can appear a commit after the dock effect. Without this, the
+  // host stays parked at the left edge and the open pane is an empty box.
+  const setGraphSlot = useCallback((node: HTMLDivElement | null) => {
+    graphSlotRef.current = node;
+    const host = graphHostRef.current;
+    const workspace = workspaceRef.current;
+    if (!host || !workspace) return;
+    if (node) {
+      dockHost(host, node);
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    } else if (!panes.graph.open) {
+      parkHost(host, workspace);
+    }
+  }, [panes.graph.open]);
+
   const openCount = (Object.keys(panes) as PaneId[]).filter((id) => panes[id].open).length;
 
   const closePane = useCallback((id: PaneId) => {
-    setPanes((prev) => {
-      const othersOpen = (Object.keys(prev) as PaneId[]).filter((k) => k !== id && prev[k].open);
-      if (othersOpen.length === 0) return prev;
-      return {
-        ...prev,
-        [id]: { open: false },
-      };
-    });
-  }, []);
+    const othersOpen = (Object.keys(panes) as PaneId[]).filter((k) => k !== id && panes[k].open);
+    if (othersOpen.length === 0) return;
+    if (id === "graph") setRecalcMode("auto");
+    setPanes((prev) => ({
+      ...prev,
+      [id]: { open: false },
+    }));
+  }, [panes, setRecalcMode]);
 
   const openPane = useCallback((id: PaneId) => {
     setPanes((prev) => ({
@@ -182,8 +244,9 @@ export function SplitWorkspace({ modelPane }: { modelPane: ReactNode }) {
   const defaultSize = equalDefaultSize(openCount);
 
   /**
-   * Keep a single mount per viewer (3D / floorplan / graph). Closed panes park
-   * off-screen so WebGL / Cytoscape stay alive; open panes dock into slots.
+   * 3D and the plan stay mounted and park off-screen so WebGL survives a
+   * close. The graph does not: Cytoscape restyles every node it holds, so a
+   * closed graph pane must not exist. It mounts again when the pane opens.
    */
   useLayoutEffect(() => {
     const workspace = workspaceRef.current;
@@ -205,8 +268,10 @@ export function SplitWorkspace({ modelPane }: { modelPane: ReactNode }) {
         parkHost(floorHost, workspace);
       }
 
-      if (panes.graph.open && graphSlotRef.current) {
-        dockHost(graphHost, graphSlotRef.current);
+      // A missing slot must not park a graph that is already on screen.
+      // Parking here left the open pane as an empty box.
+      if (panes.graph.open) {
+        if (graphSlotRef.current) dockHost(graphHost, graphSlotRef.current);
       } else {
         parkHost(graphHost, workspace);
       }
@@ -317,14 +382,14 @@ export function SplitWorkspace({ modelPane }: { modelPane: ReactNode }) {
               minSize={16}
               className="min-w-0"
             >
-              <div ref={graphSlotRef} className="relative h-full w-full overflow-hidden" />
+              <div ref={setGraphSlot} className="relative h-full w-full overflow-hidden" />
             </Panel>
           )}
 
           {openCount === 0 && <div ref={threeSlotRef} className="h-full w-full" />}
         </PanelGroup>
 
-        {/* Keep-alive hosts — never unmounted while the workspace lives */}
+        {/* 3D and plan stay mounted. The graph mounts only while its pane is open. */}
         <div
           ref={threeHostRef}
           className="overflow-hidden bg-background shadow-sm"
@@ -363,7 +428,11 @@ export function SplitWorkspace({ modelPane }: { modelPane: ReactNode }) {
             icon={PANE_META.graph.icon}
             onClose={() => closePane("graph")}
           >
-            <GraphViewer className="h-full" />
+            {showGraph ? (
+              <GraphPaneBoundary>
+                <GraphViewer className="h-full" />
+              </GraphPaneBoundary>
+            ) : null}
           </PaneChrome>
         </div>
       </div>

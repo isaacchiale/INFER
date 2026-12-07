@@ -228,6 +228,96 @@ def test_u_stair_keeps_arms_separate_and_turns_at_mid_depth():
     assert P[-1, 2] == pytest.approx(z_top, abs=1e-6)
 
 
+def _open_flight(m: Mesh, x0: float, y0: float, dy: float, n: int, z0: float) -> float:
+    """Open-riser treads, 1 m wide from ``x0``, stepping ``dy`` per riser."""
+    for i in range(n):
+        y = y0 + i * dy
+        ys = sorted((y, y + dy))
+        m.slab([(x0, ys[0]), (x0 + 1, ys[0]), (x0 + 1, ys[1]), (x0, ys[1])], z0 + (i + 1) * H, 0.04)
+    return z0 + n * H
+
+
+def _u_arms_split(P: np.ndarray, z_l: float):
+    a = P[(P[:, 2] < z_l - 0.02) & (P[:, 1] > 0.3)]
+    b = P[(P[:, 2] > z_l + 0.02) & (P[:, 1] < 1.5)]
+    return a, b
+
+
+def test_stray_face_under_the_landing_does_not_drop_the_lower_flight():
+    m = Mesh()
+    z_l = _open_flight(m, 0.0, 0.0, D, 8, 0.0) + H
+    y_l = 8 * D
+    m.slab([(0, y_l), (2.2, y_l), (2.2, y_l + 1.2), (0, y_l + 1.2)], z_l, 0.04)
+    # A small cap tucked under the landing edge, a few cm below it.
+    m.slab([(0.95, y_l - 0.2), (1.25, y_l - 0.2), (1.25, y_l + 0.1), (0.95, y_l + 0.1)], z_l - H + 0.07, 0.02)
+    z_top = _open_flight(m, 1.2, y_l, -D, 8, z_l)
+    res, P = _run(m)
+    assert "multiple_step_chains" not in res.warnings
+    assert P[0, 2] < 0.3, "walk must start at the bottom flight"
+    assert P[-1, 2] == pytest.approx(z_top + H, abs=0.05)
+    a, b = _u_arms_split(P, z_l)
+    assert len(a) and len(b)
+    assert np.allclose(a[:, 0], 0.5, atol=0.05)
+    assert np.allclose(b[:, 0], 1.7, atol=0.05)
+
+
+def test_flights_join_across_a_landing_left_out_of_the_mesh():
+    m = Mesh()
+    z_l = _open_flight(m, 0.0, 0.0, D, 8, 0.0)
+    y_l = 8 * D
+    # No landing slab. The upper flight's first tread is level with the
+    # lower flight's last, across the turn.
+    m.slab([(1.2, y_l - D), (2.2, y_l - D), (2.2, y_l), (1.2, y_l)], z_l, 0.04)
+    z_top = _open_flight(m, 1.2, y_l - D, -D, 7, z_l)
+    # Flight assemblies are walked without an outline (the landing that
+    # would bound the turn is the part that is missing).
+    dbg: dict = {}
+    res = derive_walkline([m.part()], None, None, dbg)
+    assert res is not None, dbg.get("fail")
+    P = np.asarray(res.points)
+    assert "multiple_step_chains" not in res.warnings
+    assert P[0, 2] < 0.3
+    assert P[-1, 2] == pytest.approx(z_top + H, abs=0.05)
+    a, b = _u_arms_split(P, z_l)
+    assert len(a) and len(b)
+    assert np.allclose(a[:, 0], 0.5, atol=0.05)
+    assert np.allclose(b[:, 0], 1.7, atol=0.05)
+
+
+def test_missing_landing_two_risers_up_is_walked_flat_before_the_turn():
+    m = Mesh()
+    z_a = _open_flight(m, 0.0, 0.0, D, 8, 0.0)
+    y_l = 8 * D
+    # Landing slab (z_a + H) lives in another IFC element, so only the
+    # flights are meshed: the upper flight starts two risers above the lower.
+    z_top = _open_flight(m, 1.2, y_l + 0.6, -D, 8, z_a + H)
+    dbg: dict = {}
+    res = derive_walkline([m.part()], None, None, dbg)
+    assert res is not None, dbg.get("fail")
+    P = np.asarray(res.points)
+    assert P[-1, 2] == pytest.approx(z_top + H, abs=0.05)
+    on_landing = P[((P[:, 0] < 1.0) & (P[:, 1] > y_l + 0.15)) | ((P[:, 0] < 1.5) & (P[:, 1] > y_l + 0.85))]
+    assert len(on_landing)
+    assert np.allclose(on_landing[:, 2], z_a + H, atol=0.05), "turn must be flat at landing height"
+
+
+def test_u_turn_clears_the_nosing_when_the_landing_ring_has_an_edge_through_it():
+    from app.services.stair_walkline import PlanarFace, Step, _landing_join
+
+    def seg(a, b):
+        return [[a[0], a[1], 3.0], [b[0], b[1], 3.0]]
+
+    # Landing x 0..1.4, y -1.2..1.2, plus a stray inner edge along the nosing line x=0.
+    ring = [(0, -1.2), (1.4, -1.2), (1.4, 1.2), (0, 1.2)]
+    segs = [seg(ring[i], ring[(i + 1) % 4]) for i in range(4)] + [seg((0.0, -1.2), (0.0, 0.0))]
+    landing = PlanarFace(np.array([0, 0, 1.0]), 3.36, np.array([0.7, 0, 3.0]), 3.0, 3.0, np.array(segs, float))
+    t = np.array([1.0, 0.0])
+    a = Step(np.array([0.0, -0.6, 3.0]), t, np.zeros(3), None, None, np.zeros((2, 2)))
+    b = Step(np.array([-0.25, 0.6, 3.17]), -t, np.zeros(3), None, None, np.zeros((2, 2)))
+    pts = _landing_join(a, b, np.array([0.0, 0.6, 3.0]), landing)
+    assert pts and min(p[0] for p in pts) == pytest.approx(0.7, abs=0.05)
+
+
 def _sector(m: Mesh, centre, r_in, r_out, a0_deg, step_deg, n, z0, *, ccw=True):
     cx, cy = centre
     sgn = 1.0 if ccw else -1.0

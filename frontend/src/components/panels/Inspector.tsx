@@ -5,6 +5,7 @@ import { toDisplayGraph } from "@/lib/graph-layout";
 import { doorIdFromVizEdge } from "@/lib/navmesh";
 import { toast } from "sonner";
 import { toastExclusionToggle, exclusionNodeLabel } from "@/lib/exclusion-toast";
+import { LIST_ROW_HOVER } from "@/lib/floating-panel";
 import { cn } from "@/lib/utils";
 import type { EntitiesExtract } from "@/api/models";
 import type { FootprintsDocument, SpaceFootprint } from "@/types/footprints";
@@ -102,10 +103,84 @@ function spaceIdsTouchingDoor(graph: ConnectivityGraph, doorId: string): string[
   return ids;
 }
 
+type DisplayEdge = ReturnType<typeof toDisplayGraph>["edges"][number];
+
+/**
+ * Built once per catalog pass. Without it, every link called `toDisplayGraph`
+ * and then scanned every space — on LOWZONE that is the whole building,
+ * once per link, on the remove click.
+ */
+type PortalResolveCache = {
+  edgeById: Map<string, DisplayEdge>;
+  spaceNameById: Map<string, string>;
+  storeyNameBySpaceId: Map<string, string | null>;
+  storeyIdBySpaceId: Map<string, string | null>;
+  doorByGid: Map<string, NonNullable<FootprintsDocument["doors"]>[number]>;
+  spacesByDoor: Map<string, string[]>;
+};
+
+function portalResolveCache(
+  footprints: FootprintsDocument | null,
+  graph: ConnectivityGraph | null,
+  display: ReturnType<typeof toDisplayGraph> | null,
+): PortalResolveCache {
+  const storeyNames = new Map<string, string>();
+  for (const storey of footprints?.storeys ?? []) {
+    storeyNames.set(storey.global_id, storey.name || "Unknown level");
+  }
+  const spaceNameById = new Map<string, string>();
+  const storeyNameBySpaceId = new Map<string, string | null>();
+  const storeyIdBySpaceId = new Map<string, string | null>();
+  for (const space of footprints?.spaces ?? []) {
+    const id = `space:${space.global_id}`;
+    spaceNameById.set(id, space.name || space.global_id);
+    storeyIdBySpaceId.set(id, space.storey_global_id ?? null);
+    storeyNameBySpaceId.set(
+      id,
+      space.storey_global_id ? (storeyNames.get(space.storey_global_id) ?? null) : null,
+    );
+  }
+  const doorByGid = new Map<string, NonNullable<FootprintsDocument["doors"]>[number]>();
+  for (const door of footprints?.doors ?? []) doorByGid.set(door.global_id, door);
+  const edgeById = new Map<string, DisplayEdge>();
+  for (const edge of display?.edges ?? []) edgeById.set(edge.id, edge);
+  const spacesByDoor = new Map<string, string[]>();
+  if (graph) {
+    for (const edge of graph.edges) {
+      const doorId = edge.source.startsWith("door:")
+        ? edge.source
+        : edge.target.startsWith("door:")
+          ? edge.target
+          : null;
+      const spaceId = edge.source.startsWith("space:")
+        ? edge.source
+        : edge.target.startsWith("space:")
+          ? edge.target
+          : null;
+      if (!doorId || !spaceId) continue;
+      const list = spacesByDoor.get(doorId);
+      if (list) {
+        if (!list.includes(spaceId)) list.push(spaceId);
+      } else {
+        spacesByDoor.set(doorId, [spaceId]);
+      }
+    }
+  }
+  return {
+    edgeById,
+    spaceNameById,
+    storeyNameBySpaceId,
+    storeyIdBySpaceId,
+    doorByGid,
+    spacesByDoor,
+  };
+}
+
 function resolvePortalItem(
   rawId: string,
   footprints: FootprintsDocument | null,
   graph: ConnectivityGraph | null,
+  cache?: PortalResolveCache,
 ): PortalItem | null {
   if (!rawId.startsWith("portal:")) return null;
   const portalId = rawId.slice("portal:".length);
@@ -114,8 +189,12 @@ function resolvePortalItem(
   if (exitMatch) {
     const doorGid = exitMatch[1]!;
     const spaceId = `space:${exitMatch[2]!}`;
-    const door = footprints?.doors.find((d) => d.global_id === doorGid) ?? null;
-    const spaceAName = spaceLabel(footprints, spaceId);
+    const door = cache
+      ? (cache.doorByGid.get(doorGid) ?? null)
+      : (footprints?.doors.find((d) => d.global_id === doorGid) ?? null);
+    const spaceAName = cache
+      ? (cache.spaceNameById.get(spaceId) ?? spaceId.slice("space:".length))
+      : spaceLabel(footprints, spaceId);
     return {
       kind: "portal",
       rawId,
@@ -127,17 +206,32 @@ function resolvePortalItem(
       spaceAName,
       spaceBName: null,
       connectedSpaceNames: [spaceAName, "Exterior"],
-      storeyName: storeyNameForSpace(footprints, spaceId),
+      storeyName: cache
+        ? (cache.storeyNameBySpaceId.get(spaceId) ?? null)
+        : storeyNameForSpace(footprints, spaceId),
     };
   }
 
-  if (!graph) return null;
-  const edge = toDisplayGraph(graph).edges.find((e) => e.id === portalId);
+  if (!graph && !cache) return null;
+  const edge = cache
+    ? cache.edgeById.get(portalId)
+    : graph
+      ? toDisplayGraph(graph).edges.find((e) => e.id === portalId)
+      : undefined;
   if (!edge) return null;
 
+  const nameOf = (spaceId: string) =>
+    cache
+      ? (cache.spaceNameById.get(spaceId) ?? spaceId.replace(/^space:/, ""))
+      : spaceLabel(footprints, spaceId);
+  const storeyOf = (spaceId: string) =>
+    cache
+      ? (cache.storeyNameBySpaceId.get(spaceId) ?? null)
+      : storeyNameForSpace(footprints, spaceId);
+
   if (edge.kind === "vertical") {
-    const spaceAName = spaceLabel(footprints, edge.source);
-    const spaceBName = spaceLabel(footprints, edge.target);
+    const spaceAName = nameOf(edge.source);
+    const spaceBName = nameOf(edge.target);
     return {
       kind: "portal",
       rawId,
@@ -149,7 +243,7 @@ function resolvePortalItem(
       spaceAName,
       spaceBName,
       connectedSpaceNames: [spaceAName, spaceBName],
-      storeyName: storeyNameForSpace(footprints, edge.source),
+      storeyName: storeyOf(edge.source),
     };
   }
 
@@ -159,18 +253,28 @@ function resolvePortalItem(
       : "space";
   const doorNodeId = doorIdFromVizEdge(edge.id);
   const doorGid = doorNodeId?.slice("door:".length) ?? null;
-  const door = doorGid ? (footprints?.doors.find((d) => d.global_id === doorGid) ?? null) : null;
+  const door = doorGid
+    ? cache
+      ? (cache.doorByGid.get(doorGid) ?? null)
+      : (footprints?.doors.find((d) => d.global_id === doorGid) ?? null)
+    : null;
   const inferred =
     Boolean(edge.inferred) ||
     edge.method === "geom_door_space" ||
     edge.method === "geom_opening_space" ||
     (portalKind === "door" && edge.method !== "ifc_rel_space_boundary");
 
-  const spaceAName = spaceLabel(footprints, edge.source);
-  const spaceBName = spaceLabel(footprints, edge.target);
-  const doorSpaceNames = doorNodeId
-    ? spaceIdsTouchingDoor(graph, doorNodeId).map((id) => spaceLabel(footprints, id))
-    : [];
+  const spaceAName = nameOf(edge.source);
+  const spaceBName = nameOf(edge.target);
+  const doorSpaceIds =
+    doorNodeId == null
+      ? []
+      : cache
+        ? (cache.spacesByDoor.get(doorNodeId) ?? [])
+        : graph
+          ? spaceIdsTouchingDoor(graph, doorNodeId)
+          : [];
+  const doorSpaceNames = doorSpaceIds.map((id) => nameOf(id));
   const connectedSpaceNames = (doorSpaceNames.length ? doorSpaceNames : [spaceAName, spaceBName])
     .filter(Boolean)
     .filter((name, i, all) => all.indexOf(name) === i)
@@ -187,7 +291,7 @@ function resolvePortalItem(
     spaceAName,
     spaceBName,
     connectedSpaceNames,
-    storeyName: storeyNameForSpace(footprints, edge.source),
+    storeyName: storeyOf(edge.source),
   };
 }
 
@@ -329,7 +433,9 @@ function spaceConnectionLabels(
   spaceId: string,
   footprints: FootprintsDocument | null,
   graph: ConnectivityGraph | null,
-  display: ReturnType<typeof toDisplayGraph> | null,
+  edges: DisplayEdge[],
+  cache: PortalResolveCache,
+  exitIds: string[],
 ): string[] {
   if (!graph) return [];
   const labels: string[] = [];
@@ -340,8 +446,7 @@ function spaceConnectionLabels(
     labels.push(label);
   };
 
-  for (const edge of display?.edges ?? []) {
-    if (edge.source !== spaceId && edge.target !== spaceId) continue;
+  for (const edge of edges) {
     if (edge.kind === "vertical") {
       const other = edge.source === spaceId ? edge.target : edge.source;
       if (other.startsWith("stair:") || other.startsWith("lift:")) {
@@ -358,7 +463,7 @@ function spaceConnectionLabels(
       push(`Vertical · ${spaceLabel(footprints, other)}`);
       continue;
     }
-    const item = resolvePortalItem(`portal:${edge.id}`, footprints, graph);
+    const item = resolvePortalItem(`portal:${edge.id}`, footprints, graph, cache);
     const otherId = edge.source === spaceId ? edge.target : edge.source;
     const otherName = spaceLabel(footprints, otherId);
     if (item?.doorName) {
@@ -370,9 +475,9 @@ function spaceConnectionLabels(
     }
   }
 
-  for (const exitId of listExitPortalIds(graph)) {
+  for (const exitId of exitIds) {
     if (!exitId.endsWith(`:${spaceId}`)) continue;
-    const item = resolvePortalItem(`portal:${exitId}`, footprints, graph);
+    const item = resolvePortalItem(`portal:${exitId}`, footprints, graph, cache);
     push(item?.doorName ? `${item.doorName} → Exterior` : "Exit → Exterior");
   }
 
@@ -548,6 +653,18 @@ export function Inspector() {
 
   const selectedItems = useMemo(() => {
     const out: SelectableItem[] = [];
+    const cache = portalResolveCache(footprintsDocument, connectivityGraph, display);
+    const edgesBySpace = new Map<string, DisplayEdge[]>();
+    for (const edge of display?.edges ?? []) {
+      const add = (id: string) => {
+        const list = edgesBySpace.get(id);
+        if (list) list.push(edge);
+        else edgesBySpace.set(id, [edge]);
+      };
+      add(edge.source);
+      add(edge.target);
+    }
+    const exitIds = listExitPortalIds(connectivityGraph);
     for (const rawId of selectedElementIds) {
       if (rawId.startsWith("portal:")) {
         const portal = resolvePortalItem(rawId, footprintsDocument, connectivityGraph);
@@ -579,7 +696,9 @@ export function Inspector() {
           spaceId,
           footprintsDocument,
           connectivityGraph,
-          display,
+          edgesBySpace.get(spaceId) ?? [],
+          cache,
+          exitIds,
         ),
       });
     }
@@ -595,90 +714,81 @@ export function Inspector() {
 
   const storeyFilter = browseStoreyId !== "all" ? browseStoreyId : null;
 
-  const catalog = useMemo((): CatalogRow[] => {
+  // Exclusion is applied afterwards. Rebuilding this list on a remove walked
+  // every link in LOWZONE, and each link rebuilt the whole link list.
+  const catalogBase = useMemo((): CatalogRow[] => {
     const q = query.trim().toLowerCase();
     const rows: CatalogRow[] = [];
+    const seen = new Set<string>();
+    const cache = portalResolveCache(footprintsDocument, connectivityGraph, display);
     const wantRegions = browseSection === "all" || browseSection === "region";
     const wantPortals = browseSection !== "region" && browseSection !== "stair";
     const wantConnectors = browseSection === "all" || browseSection === "stair";
+    const onStorey = (spaceId: string) => {
+      if (!storeyFilter) return true;
+      const storeyId = cache.storeyIdBySpaceId.get(spaceId);
+      return storeyId == null || storeyId === storeyFilter;
+    };
 
     if (wantRegions) for (const s of footprintsDocument?.spaces ?? []) {
       if (s.incomplete || s.polygon.length < 3) continue;
       if (storeyFilter && s.storey_global_id != null && s.storey_global_id !== storeyFilter) continue;
       const rawId = `space:${s.global_id}`;
       const title = s.name || s.global_id;
-      const storey =
-        footprintsDocument?.storeys?.find((st) => st.global_id === s.storey_global_id)?.name ??
-        "Unknown level";
+      const storey = cache.storeyNameBySpaceId.get(rawId) ?? "Unknown level";
       if (!matchesQuery(q, title, s.global_id, storey)) continue;
+      seen.add(rawId);
       rows.push({
         rawId,
         title,
         subtitle: storey,
         kindLabel: "Region",
-        removed: excludedNodeIds.has(rawId),
+        removed: false,
       });
     }
 
     if (wantPortals) for (const edge of display?.edges ?? []) {
       const rawId = `portal:${edge.id}`;
-      const item = resolvePortalItem(rawId, footprintsDocument, connectivityGraph);
+      const item = resolvePortalItem(rawId, footprintsDocument, connectivityGraph, cache);
       if (!item) continue;
       const section = portalBrowseSection(item);
       if (browseSection !== "all" && section !== browseSection) continue;
-      if (storeyFilter && footprintsDocument) {
-        const srcOk =
-          !edge.source.startsWith("space:") ||
-          footprintsDocument.spaces.some(
-            (s) =>
-              `space:${s.global_id}` === edge.source &&
-              (s.storey_global_id == null || s.storey_global_id === storeyFilter),
-          );
-        const tgtOk =
-          !edge.target.startsWith("space:") ||
-          footprintsDocument.spaces.some(
-            (s) =>
-              `space:${s.global_id}` === edge.target &&
-              (s.storey_global_id == null || s.storey_global_id === storeyFilter),
-          );
-        if (!srcOk && !tgtOk) continue;
-      }
+      if (storeyFilter && !onStorey(edge.source) && !onStorey(edge.target)) continue;
       const title = portalTitle(item);
       const subtitle = item.spaceBName
         ? `${item.spaceAName} ↔ ${item.spaceBName}`
         : item.spaceAName;
       if (!matchesQuery(q, title, subtitle, edge.id, portalKindLabel(item))) continue;
+      seen.add(rawId);
       rows.push({
         rawId,
         title,
         subtitle,
         kindLabel: portalKindLabel(item),
-        removed: excludedEdgeIds.has(edge.id),
+        removed: false,
       });
     }
 
     if (browseSection === "all" || browseSection === "exit") for (const exitId of listExitPortalIds(connectivityGraph)) {
       const rawId = `portal:${exitId}`;
-      if (rows.some((r) => r.rawId === rawId)) continue;
-      const item = resolvePortalItem(rawId, footprintsDocument, connectivityGraph);
+      if (seen.has(rawId)) continue;
+      const item = resolvePortalItem(rawId, footprintsDocument, connectivityGraph, cache);
       if (!item) continue;
       if (storeyFilter) {
         const spaceMatch = /^viz-exit:door:[^:]+:space:(.+)$/.exec(exitId);
-        const spaceGid = spaceMatch?.[1];
-        if (spaceGid) {
-          const sp = footprintsDocument?.spaces.find((s) => s.global_id === spaceGid);
-          if (sp?.storey_global_id != null && sp.storey_global_id !== storeyFilter) continue;
-        }
+        const spaceId = spaceMatch ? `space:${spaceMatch[1]}` : null;
+        if (spaceId && !onStorey(spaceId)) continue;
       }
       const title = portalTitle(item);
       const subtitle = `${item.spaceAName} → Exterior`;
       if (!matchesQuery(q, title, subtitle, exitId)) continue;
+      seen.add(rawId);
       rows.push({
         rawId,
         title,
         subtitle,
         kindLabel: "Exit",
-        removed: excludedEdgeIds.has(exitId),
+        removed: false,
       });
     }
 
@@ -698,12 +808,13 @@ export function Inspector() {
           ? item.storeyNames.join(" · ")
           : "Unknown level";
         if (!matchesQuery(q, item.name, item.globalId, subtitle, itemKindLabel(item))) continue;
+        seen.add(item.rawId);
         rows.push({
           rawId: item.rawId,
           title: item.name,
           subtitle,
           kindLabel: itemKindLabel(item),
-          removed: excludedNodeIds.has(item.rawId),
+          removed: false,
         });
       }
     }
@@ -717,10 +828,18 @@ export function Inspector() {
     entitiesExtract,
     display,
     connectivityGraph,
-    excludedNodeIds,
-    excludedEdgeIds,
     storeyFilter,
   ]);
+
+  const catalog = useMemo(() => {
+    if (excludedNodeIds.size === 0 && excludedEdgeIds.size === 0) return catalogBase;
+    return catalogBase.map((row) => {
+      const removed = row.rawId.startsWith("portal:")
+        ? excludedEdgeIds.has(row.rawId.slice("portal:".length))
+        : excludedNodeIds.has(row.rawId);
+      return removed === row.removed ? row : { ...row, removed };
+    });
+  }, [catalogBase, excludedNodeIds, excludedEdgeIds]);
 
   const removedRows = useMemo((): CatalogRow[] => {
     const rows: CatalogRow[] = [];
@@ -1033,8 +1152,9 @@ export function Inspector() {
                       className={cn(
                         "flex w-full flex-col gap-0.5 px-3 py-1.5 text-left",
                         already
-                          ? "bg-selection/20 hover:bg-selection/30"
-                          : "hover:bg-muted/70",
+                          ? "bg-selection/25"
+                          : "",
+                        LIST_ROW_HOVER,
                       )}
                     >
                       <span className="flex w-full min-w-0 items-center justify-between gap-1.5 text-[12px] font-medium text-foreground">
@@ -1103,10 +1223,11 @@ export function Inspector() {
                 onMouseEnter={() => setHoverId(item.rawId)}
                 onMouseLeave={() => setHoverId(null)}
                 className={cn(
-                  "mb-0.5 min-w-0 overflow-hidden rounded-[5px] border-l-2",
+                  "mb-0.5 min-w-0 overflow-hidden rounded-[5px] border-l-2 transition-colors",
+                  LIST_ROW_HOVER,
                   focused
-                    ? "border-l-[var(--selection)] bg-[color-mix(in_oklch,var(--selection)_22%,transparent)]"
-                    : "border-l-transparent hover:bg-muted/40",
+                    ? "border-l-[var(--selection)] bg-selection/25"
+                    : "border-l-transparent",
                 )}
               >
                 <div className="flex items-start gap-0.5">
@@ -1239,9 +1360,10 @@ export function Inspector() {
                   onMouseEnter={() => setHoverId(row.rawId)}
                   onMouseLeave={() => setHoverId(null)}
                   className={cn(
-                    "flex items-center gap-1 rounded-[4px] border-l-2 px-2 py-1",
+                    "flex items-center gap-1 rounded-[4px] border-l-2 px-2 py-1 transition-colors",
+                    LIST_ROW_HOVER,
                     focused
-                      ? "border-l-[var(--selection)] bg-[color-mix(in_oklch,var(--selection)_22%,transparent)]"
+                      ? "border-l-[var(--selection)] bg-selection/25"
                       : "border-l-transparent",
                   )}
                 >

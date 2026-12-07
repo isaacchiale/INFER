@@ -22,7 +22,7 @@ function so synthetic stair meshes can drive it in tests:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 import numpy as np
@@ -52,6 +52,8 @@ _RISER_Z_ABOVE_M = 0.08
 _DEFAULT_TREAD_M = 0.28
 _TREAD_CLAMP_M = (0.15, 0.45)
 _TREAD_GAP_M = 0.15
+_TIED_GAP_M = 0.01
+_TIED_RISE_M = 0.03
 _FILLET_R_M = 0.3
 _FILLET_MIN_TURN_DEG = 35.0
 _RESAMPLE_M = 0.05
@@ -59,6 +61,7 @@ _Z_SMOOTH_WINDOW = 5
 _FOOTPRINT_TOL_M = 0.15
 _MAX_TURN_DEG = 60.0
 _LANDING_TURN_DEG = 45.0
+_MIN_LANDING_DEPTH_M = 0.3
 _RISER_STD_MAX_M = 0.015
 _MIN_STEPS = 2
 # Revit writes near-zero WalkingLineOffset values; below this the walkline stays mid-width.
@@ -559,9 +562,17 @@ def _join_tread_chains(
                 dz = start.z - end.z
                 if abs(dz) <= 0.05 or 0.5 * h <= dz <= 1.6 * h:
                     gap = _face_gap(end.segs_xy, start.segs_xy)
-                    if gap > _TREAD_GAP_M:
+                    if gap <= _TREAD_GAP_M:
+                        key = (gap, j, False)
+                    elif abs(dz) <= 0.05:
+                        # Both flights stop at the same level with the
+                        # landing slab left out of the mesh.
+                        dist = float(np.linalg.norm(start.centroid[:2] - end.centroid[:2]))
+                        if dist >= 4.0:
+                            continue
+                        key = (10.0 + dist, j, True)
+                    else:
                         continue
-                    key = (gap, j, False)
                 elif 0.5 * h < dz <= 2.6 * h:
                     dist = float(np.linalg.norm(start.centroid[:2] - end.centroid[:2]))
                     if dist >= 4.0:
@@ -826,11 +837,22 @@ def _tread_chains(faces: list[PlanarFace], treads: list[int], h: float) -> list[
                 pick = key
         if pick is not None:
             best_up[a] = pick
-    by_up: dict[int, tuple[float, int]] = {}
-    for a, (gap, _, b) in best_up.items():
-        if b not in by_up or gap < by_up[b][0]:
-            by_up[b] = (gap, a)
-    nxt = {a: b for b, (_, a) in by_up.items()}
+    # Several faces can touch the same landing equally well. The one a full
+    # riser below it is the flight; a stray cap a few cm under it is not.
+    by_up: dict[int, tuple[float, float, int]] = {}
+    for a, (gap, rise_err, b) in best_up.items():
+        prev = by_up.get(b)
+        if prev is None:
+            by_up[b] = (gap, rise_err, a)
+            continue
+        p_gap, p_err, _ = prev
+        if abs(gap - p_gap) <= _TIED_GAP_M:
+            better = rise_err < p_err - _TIED_RISE_M
+        else:
+            better = gap < p_gap
+        if better:
+            by_up[b] = (gap, rise_err, a)
+    nxt = {a: b for b, (_, _, a) in by_up.items()}
     has_prev = set(nxt.values())
     chains: list[list[int]] = []
     for a in order:
@@ -983,8 +1005,14 @@ def _landing_join(
         if dot > 0:
             return []
         depth = _ray_exit(pa, ta, segs) if segs is not None else None
+        if segs is not None and (depth is None or depth < _MIN_LANDING_DEPTH_M):
+            # Merged landing rings can have inner edges right at the nosing.
+            ahead = float(np.max((segs.reshape(-1, 2) - pa) @ ta))
+            depth = ahead if ahead >= _MIN_LANDING_DEPTH_M else None
         if depth is None:
-            depth = max(0.6, float(np.linalg.norm(pb - pa)))
+            # No landing outline: a landing is about as deep as the flight is wide.
+            width = float(np.linalg.norm(a.ends[1] - a.ends[0]))
+            depth = max(0.6, width if width > 0.3 else float(np.linalg.norm(pb - pa)))
         c1 = pa + ta * (0.5 * depth)
         back = -tb
         den = float(back @ ta)
@@ -1022,6 +1050,8 @@ def _control_polyline(
     """Control points plus the indices bounding the non-stub span."""
     pts: list[np.ndarray] = []
     depths = [_flight_depth(f, hints) for f in flights]
+    rises = [s.w[2] - s.base[2] for f in flights for s in f[1:] if not s.join_before]
+    riser = float(np.median(rises)) if rises else 0.0
     first = flights[0][0]
     pts.append(np.array([*(first.w[:2] - first.t * depths[0]), first.base[2]]))
     lo_idx = 1
@@ -1029,7 +1059,14 @@ def _control_polyline(
         if fi > 0:
             prev = flights[fi - 1][-1]
             cur = flight[0]
-            entry = np.array([*(cur.w[:2] - cur.t * depths[fi]), prev.w[2]])
+            # A landing missing from the mesh still sits one riser under the
+            # next flight; step up onto it before the turn, not across it.
+            land_z = max(prev.w[2], cur.w[2] - riser) if cur.join_before else prev.w[2]
+            if land_z > prev.w[2] + 0.02:
+                edge = prev.w[:2] + prev.t * depths[fi - 1]
+                pts.append(np.array([*edge, land_z]))
+                prev = replace(prev, w=np.array([*edge, land_z]))
+            entry = np.array([*(cur.w[:2] - cur.t * depths[fi]), land_z])
             land = faces[prev.up] if prev.up is not None and prev.up in landings else None
             corners = _landing_join(prev, cur, entry, land)
             pts.extend(corners)

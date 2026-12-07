@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cancelLiveReheal, rehealModelGraph } from "@/api/models";
 import {
   buildAllStoreyNavmeshesAsync,
   buildStoreyGridsAsync,
@@ -30,15 +31,19 @@ import type { NavmeshRoute } from "@/state/infer-store";
  * returned/passed here.
  *
  * Meshes build in a Web Worker on model load, then each storey's walkability
- * grid is painted in a second worker call. Exclusion toggles rebuild only the
- * dirty storeys' meshes (main thread) and grids (worker). Routes are one A*
- * per storey over those grids, run on the main thread against the grid
- * objects in React state so their search buffers are reused across clicks.
+ * grid is painted in a second worker call. A removal paints immediately and
+ * starts the geometry recompute, then the dirty storeys' meshes. A route
+ * click waits if that work is still running, then draws the path. Routes are
+ * one A* per storey over those grids, on the main thread, so their search
+ * buffers are reused across clicks.
  */
 export function useNavmeshRouting({
   footprintsId,
   footprintsDocument,
   connectivityGraph,
+  backendModelId,
+  setConnectivityGraphOnly,
+  setGeometryBusy,
   excludedNodeIds,
   excludedEdgeIds,
   navmeshRoute,
@@ -47,10 +52,16 @@ export function useNavmeshRouting({
   setBlockedPortalIds,
   blockedSpaceIds,
   setBlockedSpaceIds,
+  recalcMode,
+  recalcNonce,
+  setRecalcPending,
 }: {
   footprintsId: string | null;
   footprintsDocument: FootprintsDocument | null;
   connectivityGraph: ConnectivityGraph | null;
+  backendModelId: string | null;
+  setConnectivityGraphOnly: (graph: ConnectivityGraph) => void;
+  setGeometryBusy: (busy: boolean) => void;
   excludedNodeIds: ReadonlySet<string>;
   excludedEdgeIds: ReadonlySet<string>;
   navmeshRoute: NavmeshRoute | null;
@@ -59,6 +70,9 @@ export function useNavmeshRouting({
   setBlockedPortalIds: (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => void;
   blockedSpaceIds: ReadonlySet<string>;
   setBlockedSpaceIds: (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => void;
+  recalcMode: "auto" | "manual";
+  recalcNonce: number;
+  setRecalcPending: (pending: boolean) => void;
 }) {
   const [navmeshPathNote, setNavmeshPathNote] = useState<string | null>(null);
   /** True when the current navmeshRoute came from exit mode (label + recompute differ). */
@@ -80,6 +94,60 @@ export function useNavmeshRouting({
   const gridsRef = useRef<StoreyGrid[]>([]);
   /** Bumps on each effect run so a stale grid build can't overwrite newer grids. */
   const buildGenRef = useRef(0);
+
+  const nodeKey = useMemo(() => [...excludedNodeIds].sort().join("\n"), [excludedNodeIds]);
+  const edgeKey = useMemo(() => [...excludedEdgeIds].sort().join("\n"), [excludedEdgeIds]);
+  const meshKey = `${nodeKey}\n--\n${edgeKey}`;
+  const graphScope = `${connectivityGraph?.model_id ?? ""}:${connectivityGraph?.variant ?? ""}:${connectivityGraph?.built_at ?? ""}`;
+  const [boundScope, setBoundScope] = useState(graphScope);
+  /** Exclusions last baked into the geometry graph. "" is a freshly loaded graph. */
+  const [healedNodeKey, setHealedNodeKey] = useState("");
+  const [holdRoute, setHoldRoute] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [latchedKey, setLatchedKey] = useState(meshKey);
+  const [meshEpoch, setMeshEpoch] = useState(0);
+  const [meshStamp, setMeshStamp] = useState(0);
+  const meshBuiltKeyRef = useRef<string | null>(null);
+  /** Mesh key a build has already started for, so the route effect does not start a second one. */
+  const meshKickRef = useRef<string | null>(null);
+  const linkFlightRef = useRef(0);
+  const linkRequestedRef = useRef<string | null>(null);
+  const liveAbortRef = useRef<AbortController | null>(null);
+
+  if (latchedKey !== meshKey) {
+    setLatchedKey(meshKey);
+    setHoldRoute(true);
+    setLinkError(null);
+    linkFlightRef.current += 1;
+    linkRequestedRef.current = null;
+    meshKickRef.current = null;
+  }
+  if (boundScope !== graphScope) {
+    setBoundScope(graphScope);
+    // The file already holds the last saved links for the cached removals.
+    // A full calculation runs on first extract and on Re-extract, not on reopen.
+    setHealedNodeKey(nodeKey);
+    setHoldRoute(false);
+    setLinkError(null);
+    linkFlightRef.current += 1;
+    linkRequestedRef.current = null;
+    meshBuiltKeyRef.current = null;
+    meshKickRef.current = null;
+  }
+  const routeHeld = holdRoute || latchedKey !== meshKey;
+  const linksStale =
+    connectivityGraph?.variant === "geometry" &&
+    Boolean(backendModelId) &&
+    healedNodeKey !== nodeKey;
+  const meshStale = meshBuiltKeyRef.current !== meshKey;
+  const recalcPending = (linksStale || meshStale) && meshBuiltKeyRef.current !== null;
+
+  const releaseRouteHold = useCallback(() => {
+    meshKickRef.current = null;
+    linkRequestedRef.current = null;
+    setHoldRoute(false);
+    setLinkError(null);
+  }, []);
 
   useEffect(() => {
     if (!footprintsDocument || !connectivityGraph) {
@@ -108,16 +176,23 @@ export function useNavmeshRouting({
         meshes,
       };
     };
+    const markMeshFresh = () => {
+      meshBuiltKeyRef.current = meshKey;
+      setMeshStamp((s) => s + 1);
+    };
     const publishGrids = (grids: StoreyGrid[]) => {
       gridsRef.current = grids;
       setStoreyGrids(grids);
+      markMeshFresh();
     };
+    meshKickRef.current = meshKey;
 
     // Exclusion-only: one dirty storey per turn so a bulk remove does not
     // rebuild every LOWZONE floor inside the click.
     if (dirty !== "all" && prev) {
       if (dirty.size === 0) {
         remember(prev.meshes);
+        markMeshFresh();
         return;
       }
       const gen = ++buildGenRef.current;
@@ -188,14 +263,119 @@ export function useNavmeshRouting({
     return () => {
       cancelled = true;
     };
-  }, [footprintsDocument, connectivityGraph, excludedNodeIds, excludedEdgeIds]);
+  }, [footprintsDocument, connectivityGraph, meshEpoch]);
+
+  // Latest reheal starter. Assigned during render so an effect sees this turn's ids.
+  const startLinkRehealRef = useRef<(delayMs: number) => () => void>(() => () => {});
+  startLinkRehealRef.current = (delayMs: number) => {
+    if (!backendModelId) return () => {};
+    setGeometryBusy(true);
+    const gen = ++linkFlightRef.current;
+    const ids = [...excludedNodeIds];
+    const key = nodeKey;
+    const modelId = backendModelId;
+    // Rooms just put back, including the last one. Their floors are rebuilt;
+    // the rest of the building stays as saved.
+    const focusIds =
+      ids.length === 0 ? healedNodeKey.split("\n").filter((id) => id.length > 0) : [];
+    // The previous heal's answer would be thrown away. Stop it now so it
+    // does not keep the CPU while this one runs.
+    liveAbortRef.current?.abort();
+    const controller = new AbortController();
+    liveAbortRef.current = controller;
+    cancelLiveReheal(modelId, gen);
+    let requestStarted = false;
+    const timer = window.setTimeout(() => {
+      requestStarted = true;
+      void (async () => {
+        try {
+          const g = await rehealModelGraph(
+            modelId,
+            ids,
+            "geometry",
+            controller.signal,
+            gen,
+            false,
+            focusIds,
+          );
+          if (gen !== linkFlightRef.current) return;
+          setHealedNodeKey(key);
+          setConnectivityGraphOnly(g);
+        } catch (err) {
+          if (gen !== linkFlightRef.current) return;
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setLinkError(err instanceof Error ? err.message : "Failed to recalculate geometry");
+        } finally {
+          if (gen === linkFlightRef.current) setGeometryBusy(false);
+        }
+      })();
+    }, delayMs);
+    return () => {
+      window.clearTimeout(timer);
+      if (!requestStarted && gen === linkFlightRef.current) setGeometryBusy(false);
+    };
+  };
+
+  // Auto: a removal rebuilds only the floors that removal touches.
+  // Reopening a file keeps the saved links. Manual waits for Recalculate.
+  useEffect(() => {
+    if (recalcMode === "manual" || !linksStale || !backendModelId) {
+      setGeometryBusy(false);
+      return;
+    }
+    return startLinkRehealRef.current(350);
+  }, [recalcMode, linksStale, nodeKey, backendModelId, excludedNodeIds, setConnectivityGraphOnly, setGeometryBusy, graphScope]);
+
+  const appliedNonceRef = useRef(0);
+  useEffect(() => {
+    if (recalcMode !== "manual") return;
+    if (recalcNonce === appliedNonceRef.current) return;
+    appliedNonceRef.current = recalcNonce;
+    if (!linksStale) {
+      if (meshStale) setMeshEpoch((epoch) => epoch + 1);
+      return;
+    }
+    return startLinkRehealRef.current(0);
+  }, [recalcMode, recalcNonce, linksStale, meshStale]);
+
+  useEffect(() => {
+    setRecalcPending(recalcPending);
+  }, [recalcPending, setRecalcPending]);
+
+  // Walk-mesh rebuild follows a geometry update via the graph dependency
+  // above. An exclusion that does not change geometry (IFC variant, or a
+  // connection-only remove) still rebuilds the mesh on its own.
+  // Manual mode leaves that rebuild until Recalculate bumps the epoch.
+  useEffect(() => {
+    if (recalcMode === "manual") return;
+    if (linksStale || !meshStale) return;
+    if (!footprintsDocument || !connectivityGraph) return;
+    if (meshKickRef.current === meshKey) return;
+    meshKickRef.current = meshKey;
+    setMeshEpoch((epoch) => epoch + 1);
+  }, [recalcMode, linksStale, meshStale, meshKey, meshStamp, footprintsDocument, connectivityGraph]);
 
   // Recompute the route whenever pins or grids change (persists across
   // IFC/navmesh toggle and storey switches ? the end pin may be on a
   // different storey).
   useEffect(() => {
+    // A removal drops the old line. Recalculation is already running above.
+    if (routeHeld) {
+      if (navmeshRoute) setNavmeshRoute(null);
+      if (isExitRoute) setIsExitRoute(false);
+      setNavmeshPathNote(null);
+      return;
+    }
     if (!navmeshRoute) {
       setNavmeshPathNote(null);
+      return;
+    }
+
+    const wantsPath =
+      isExitRoute || (navmeshRoute.end != null && navmeshRoute.endStoreyId != null);
+    if (wantsPath && (linksStale || meshStale)) {
+      if (linkError) setNavmeshPathNote(linkError);
+      else if (recalcMode === "manual") setNavmeshPathNote("Switch to Live to update the route");
       return;
     }
 
@@ -352,6 +532,19 @@ export function useNavmeshRouting({
     navmeshRoute?.end?.x,
     navmeshRoute?.end?.y,
     setNavmeshRoute,
+    routeHeld,
+    linksStale,
+    meshStale,
+    meshStamp,
+    linkError,
+    recalcMode,
+    nodeKey,
+    meshKey,
+    backendModelId,
+    healedNodeKey,
+    setConnectivityGraphOnly,
+    setGeometryBusy,
+    excludedNodeIds,
   ]);
 
   // Model change ? clear pins and path (storey switches and IFC?navmesh
@@ -377,6 +570,7 @@ export function useNavmeshRouting({
     navmeshPathNote,
     isExitRoute,
     setIsExitRoute,
+    releaseRouteHold,
     blockedPortalIds,
     setBlockedPortalIds,
     blockedSpaceIds,

@@ -14,6 +14,8 @@ import {
   stairSplicePlanSamples,
   walkPathSamplesForHop,
 } from "./route-tube.ts";
+import { roundSharpCorners3 } from "./tube-corners.ts";
+import * as THREE from "three";
 import type { FootprintsDocument } from "../types/footprints.ts";
 import type { ConnectivityGraph, RouteResult } from "../types/graph.ts";
 
@@ -83,6 +85,116 @@ const localBounds = {
   minZ: -15,
   maxZ: 5,
 };
+
+/** U-turn, tips 3.2 m apart at y=2, bulge toward +Y. */
+function halfTurnLanding(opts: {
+  spaceMaxY: number;
+  wall: Array<{ x: number; y: number }> | null;
+}): FootprintsDocument {
+  return {
+    schema_version: "1.0",
+    model_id: "t",
+    coordinate_system: "ifc_world_xy_metres",
+    storeys: [
+      { global_id: "S1", name: "L1", elevation: 0 },
+      { global_id: "S2", name: "L2", elevation: 3 },
+      { global_id: "S3", name: "L3", elevation: 6 },
+    ],
+    spaces: [
+      {
+        global_id: "PAD",
+        name: "PAD",
+        storey_global_id: "S2",
+        polygon: [
+          { x: -1, y: -1 },
+          { x: 5, y: -1 },
+          { x: 5, y: opts.spaceMaxY },
+          { x: -1, y: opts.spaceMaxY },
+        ],
+        incomplete: false,
+        method: "ifc_placement_bbox",
+      },
+    ],
+    doors: [],
+    walls: opts.wall
+      ? [
+          {
+            global_id: "W",
+            name: "W",
+            storey_global_id: "S2",
+            polygon: opts.wall,
+            incomplete: false,
+            method: "ifc_placement_bbox",
+          },
+        ]
+      : [],
+    stairs: [
+      {
+        global_id: "ST_LO",
+        name: "Lower",
+        storey_global_id: "S1",
+        polygon: [
+          { x: -0.4, y: 0 },
+          { x: 0.4, y: 0 },
+          { x: 0.4, y: 2 },
+          { x: -0.4, y: 2 },
+        ],
+        incomplete: false,
+        method: "ifc_placement_bbox",
+        walk_path: [
+          { x: 0, y: 0, z: 0 },
+          { x: 0, y: 2, z: 3 },
+        ],
+        walk_path_method: "mesh_tread_slices",
+      },
+      {
+        global_id: "ST_HI",
+        name: "Upper",
+        storey_global_id: "S2",
+        polygon: [
+          { x: 2.8, y: 0 },
+          { x: 3.6, y: 0 },
+          { x: 3.6, y: 2 },
+          { x: 2.8, y: 2 },
+        ],
+        incomplete: false,
+        method: "ifc_placement_bbox",
+        walk_path: [
+          { x: 3.2, y: 2, z: 3 },
+          { x: 3.2, y: 0, z: 6 },
+        ],
+        walk_path_method: "mesh_tread_slices",
+      },
+    ],
+  };
+}
+
+function landingPlanSpan(doc: FootprintsDocument): number {
+  const graph: ConnectivityGraph = {
+    schema_version: "1.0",
+    model_id: "t",
+    variant: "geometry",
+    nodes: [
+      { id: "space:PAD", kind: "space", global_id: "PAD", name: "PAD", storey_global_id: "S2" },
+    ],
+    edges: [],
+  };
+  const tubes = buildNavmeshRouteTubePolylines({
+    segments: [
+      { storeyId: "S1", points: [{ x: 0, y: 0 }] },
+      { storeyId: "S2", points: [{ x: 1.6, y: 2 }] },
+      { storeyId: "S3", points: [{ x: 3.2, y: 0 }] },
+    ],
+    graphNodeIds: ["stair:ST_LO", "stair:ST_HI"],
+    footprints: doc,
+    graph,
+    modelBounds: { ...localBounds, maxY: 12 },
+  });
+  const stair = tubes!.find((s) => s.role === "stair");
+  assert.ok(stair);
+  const planY = stair!.points.map((p) => -p.z);
+  return Math.max(...planY) - Math.min(...planY);
+}
 
 describe("route-tube", () => {
   it("returns null without route or model bounds", () => {
@@ -597,6 +709,97 @@ describe("route-tube", () => {
     assert.ok(top.x < 3.2, `ran onto the landing, x=${top.x}`);
   });
 
+  it("leads a buried tread line one step past the outline", () => {
+    // LOWZONE slice: the first sample sits on the second step, inside the
+    // stair outline. The chain used by Allplan plants a point one tread
+    // before the first nosing; this line never got that chain.
+    const walk = [
+      { x: 0.3, y: 0, z: 0.17 },
+      { x: 0.55, y: 0, z: 0.345 },
+      { x: 0.8, y: 0, z: 0.52 },
+      { x: 1.05, y: 0, z: 0.695 },
+      { x: 3.7, y: 0, z: 2.75 },
+    ];
+    const poly = [
+      { x: 0, y: -1 },
+      { x: 4, y: -1 },
+      { x: 4, y: 1 },
+      { x: 0, y: 1 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0.3, y: 0 },
+      to: { x: 3.7, y: 0 },
+      elevFrom: 0,
+      elevTo: 2.8,
+      walkPath: walk,
+      stairPolygon: poly,
+      walkPathMethod: "mesh_tread_slices",
+    });
+    const low = hop[0]!;
+    assert.ok(low.x < -0.35, `should sit on the landing, before the first step, x=${low.x}`);
+    assert.ok(low.x > -1.1, `should stay within two treads of the stair, x=${low.x}`);
+    assert.ok(low.z < 0.08, `landing should be at the floor, z=${low.z}`);
+    const top = hop[hop.length - 1]!;
+    assert.ok(top.x > 4, `should clear the last step, x=${top.x}`);
+  });
+
+  it("leads a first-tread line that sits outside the stair outline", () => {
+    // 144A-5th slice: the first sample is one riser up, and it lies outside
+    // the kerb / landing piece, so an inside-only check left the tube on
+    // that tread.
+    const walk = [
+      { x: 0.3, y: 0, z: 0.155 },
+      { x: 0.06, y: 0, z: 0.175 },
+      { x: -0.18, y: 0, z: 0.34 },
+      { x: -0.43, y: 0, z: 0.515 },
+      { x: -2.5, y: 0, z: 2.6 },
+    ];
+    const poly = [
+      { x: -2, y: -0.4 },
+      { x: -1.2, y: -0.4 },
+      { x: -1.2, y: 0.4 },
+      { x: -2, y: 0.4 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0.3, y: 0 },
+      to: { x: -2.5, y: 0 },
+      elevFrom: 0,
+      elevTo: 2.8,
+      walkPath: walk,
+      stairPolygon: poly,
+      walkPathMethod: "mesh_tread_slices",
+    });
+    const low = hop[0]!;
+    assert.ok(low.x > 0.65, `should sit on the landing, before the first step, x=${low.x}`);
+    assert.ok(low.x < 1.2, `ran too far onto the landing, x=${low.x}`);
+    assert.ok(low.z < 0.05, `landing should be at the floor, z=${low.z}`);
+  });
+
+  it("leaves a line that already starts on the landing", () => {
+    const walk = [
+      { x: 0.3, y: 0, z: 0.01 },
+      { x: 0.55, y: 0, z: 0.18 },
+      { x: 0.8, y: 0, z: 0.36 },
+      { x: 2.4, y: 0, z: 1.6 },
+    ];
+    const hop = walkPathSamplesForHop({
+      from: { x: 0.3, y: 0 },
+      to: { x: 2.4, y: 0 },
+      elevFrom: 0,
+      elevTo: 2.8,
+      walkPath: walk,
+      stairPolygon: [
+        { x: 1, y: -1 },
+        { x: 3, y: -1 },
+        { x: 3, y: 1 },
+        { x: 1, y: 1 },
+      ],
+      walkPathMethod: "mesh_treads",
+    });
+    assert.ok(Math.abs(hop[0]!.x - 0.3) < 0.05, `moved a landing start, x=${hop[0]!.x}`);
+    assert.ok(hop[0]!.z < 0.05, `lifted off the landing, z=${hop[0]!.z}`);
+  });
+
   it("does not invent a ramp from the first tread down to the floor", () => {
     const walk = [
       { x: 1.2, y: 0, z: 1.4 },
@@ -972,6 +1175,132 @@ describe("route-tube", () => {
     assert.equal(entry.length, 2);
   });
 
+  it("keeps the door when the stair shortcut would pass beside the leaf", () => {
+    // Smiley KG: the flight tip is about 1.1 m from the door. Trimming every
+    // vertex inside 4 m of that tip drops the door and the chord misses the leaf.
+    const door = { x: 3.34, y: 2.36 };
+    const doc: FootprintsDocument = {
+      schema_version: "1.0",
+      model_id: "t",
+      coordinate_system: "ifc_world_xy_metres",
+      storeys: [
+        { global_id: "S1", name: "KG", elevation: 0 },
+        { global_id: "S2", name: "EG", elevation: 3 },
+      ],
+      spaces: [
+        {
+          global_id: "A",
+          name: "A",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 0, y: 0 },
+            { x: 6, y: 0 },
+            { x: 6, y: 6 },
+            { x: 0, y: 6 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+        },
+      ],
+      doors: [
+        {
+          global_id: "D",
+          name: "Tür-KG-1-2",
+          storey_global_id: "S1",
+          point: door,
+          segment: [],
+          normal: { x: 0, y: 1 },
+          incomplete: false,
+          method: "ifc_mesh_xy_centroid",
+        },
+      ],
+      stairs: [
+        {
+          global_id: "ST",
+          name: "Stair",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 2.0, y: 0.4 },
+            { x: 3.0, y: 0.4 },
+            { x: 3.0, y: 1.9 },
+            { x: 2.0, y: 1.9 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 2.47, y: 1.71, z: 0 },
+            { x: 2.2, y: 0.7, z: 3 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        {
+          storeyId: "S1",
+          points: [
+            { x: 3.34, y: 5 },
+            { x: 3.34, y: 2.41 },
+            { x: 3.34, y: 2.21 },
+            { x: 2.8, y: 1.9 },
+          ],
+        },
+        {
+          storeyId: "S2",
+          points: [
+            { x: 2.2, y: 0.7 },
+            { x: 2.2, y: 4 },
+          ],
+        },
+      ],
+      graphNodeIds: ["stair:ST"],
+      footprints: doc,
+      modelBounds: { minX: 0, maxX: 6, minY: 0, maxY: 4, minZ: -6, maxZ: 0 },
+    });
+    const floor = tubes!.filter((s) => s.role === "floor")[0]!;
+    const planOf = (p: { x: number; z: number }) => ({ x: p.x, y: -p.z });
+    const distToDoor = (pts: Array<{ x: number; y: number; z: number }>) => {
+      let best = Infinity;
+      for (let i = 1; i < pts.length; i++) {
+        const a = planOf(pts[i - 1]!);
+        const b = planOf(pts[i]!);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const l2 = dx * dx + dy * dy;
+        const t =
+          l2 < 1e-12
+            ? 0
+            : Math.max(0, Math.min(1, ((door.x - a.x) * dx + (door.y - a.y) * dy) / l2));
+        best = Math.min(best, Math.hypot(door.x - (a.x + t * dx), door.y - (a.y + t * dy)));
+      }
+      return best;
+    };
+    assert.ok(distToDoor(floor.points) <= 0.02, `centreline offset=${distToDoor(floor.points)}`);
+    const run = floor.points.some((p) => {
+      const dx = Math.abs(p.x - door.x);
+      const dy = Math.abs(-p.z - door.y);
+      return dx < 0.05 && Math.abs(dy - 0.2) < 0.04;
+    });
+    assert.ok(run, "straight run should end 0.2 m from the door centre");
+    const rounded = roundSharpCorners3(floor.points, floor.pins);
+    assert.ok(
+      distToDoor(rounded) <= 0.05,
+      `fillet pulled the tube off the door centre, offset=${distToDoor(rounded)}`,
+    );
+    const curve = new THREE.CatmullRomCurve3(
+      rounded.map((p) => new THREE.Vector3(p.x, p.y, p.z)),
+      false,
+      "centripetal",
+    );
+    let bow = Infinity;
+    for (let i = 0; i <= 80; i++) {
+      const p = curve.getPoint(i / 80);
+      bow = Math.min(bow, Math.hypot(door.x - p.x, door.y - -p.z));
+    }
+    assert.ok(bow <= 0.08, `smoothed tube misses the door centre, offset=${bow}`);
+  });
+
   it("adds a visual splice between navmesh cross-storey segments", () => {
     const multi: FootprintsDocument = {
       ...footprints,
@@ -1263,7 +1592,7 @@ describe("route-tube", () => {
     assert.ok(clipped.every((p) => p.z >= 3.0 && p.z <= 7.5));
   });
 
-  it("walks the landing between flights with A* instead of a chord", () => {
+  it("joins the landing between flights with a straight thread", () => {
     // Two rooms share a wall. The stair tips sit on opposite sides, and the
     // only opening is a door — a chord along y=0.5 would cut the wall.
     const landing: FootprintsDocument = {
@@ -1398,9 +1727,364 @@ describe("route-tube", () => {
     assert.ok(tubes);
     const stair = tubes!.find((s) => s.role === "stair");
     assert.ok(stair);
-    const zs = stair!.points.map((p) => p.z);
-    const span = Math.max(...zs) - Math.min(...zs);
-    assert.ok(span > 0.8, `landing join stayed a chord through the wall, z span=${span}`);
+    // Plan Y lifts to Three -Z. Both flights sit on y=0.5, so a thread between
+    // them does not detour up to the door.
+    const planY = stair!.points.map((p) => -p.z);
+    const span = Math.max(...planY) - Math.min(...planY);
+    assert.ok(span < 0.35, `landing thread left the line between the tips, span=${span}`);
+    const planX = stair!.points.map((p) => p.x);
+    assert.ok(Math.max(...planX) - Math.min(...planX) > 5, "both flights should stay in the shaft");
+  });
+
+  it("joins a half-turn with a curve flatter than a semicircle", () => {
+    const u: FootprintsDocument = {
+      schema_version: "1.0",
+      model_id: "t",
+      coordinate_system: "ifc_world_xy_metres",
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 3 },
+        { global_id: "S3", name: "L3", elevation: 6 },
+      ],
+      spaces: [],
+      doors: [],
+      stairs: [
+        {
+          global_id: "ST_LO",
+          name: "Lower",
+          storey_global_id: "S1",
+          polygon: [
+            { x: -0.4, y: 0 },
+            { x: 0.4, y: 0 },
+            { x: 0.4, y: 2 },
+            { x: -0.4, y: 2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 0, y: 0, z: 0 },
+            { x: 0, y: 2, z: 3 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+        {
+          global_id: "ST_HI",
+          name: "Upper",
+          storey_global_id: "S2",
+          polygon: [
+            { x: 1.2, y: 0 },
+            { x: 2, y: 0 },
+            { x: 2, y: 2 },
+            { x: 1.2, y: 2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 1.6, y: 2, z: 3 },
+            { x: 1.6, y: 0, z: 6 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        { storeyId: "S1", points: [{ x: 0, y: 0 }] },
+        { storeyId: "S2", points: [{ x: 0.8, y: 2 }] },
+        { storeyId: "S3", points: [{ x: 1.6, y: 0 }] },
+      ],
+      graphNodeIds: ["stair:ST_LO", "stair:ST_HI"],
+      footprints: u,
+      modelBounds: { ...localBounds, maxY: 12 },
+    });
+    const stair = tubes!.find((s) => s.role === "stair");
+    assert.ok(stair);
+    // Plan Y lifts to Three -Z. Flights run y=0..2, tips 1.6 m apart.
+    // A semicircle would peak 0.8 m past the tips (span 2.8). The default
+    // bulge is about 0.34 m (span ~2.34).
+    const planY = stair!.points.map((p) => -p.z);
+    const span = Math.max(...planY) - Math.min(...planY);
+    assert.ok(span > 2.15, `curve should bulge past the flight tips, span=${span}`);
+    assert.ok(span < 2.65, `curve should stay under a semicircle, span=${span}`);
+  });
+
+  it("bends the landing thread off a railing instead of cutting through it", () => {
+    const u: FootprintsDocument = {
+      schema_version: "1.0",
+      model_id: "t",
+      coordinate_system: "ifc_world_xy_metres",
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 3 },
+        { global_id: "S3", name: "L3", elevation: 6 },
+      ],
+      spaces: [],
+      doors: [],
+      furniture: [
+        {
+          global_id: "R",
+          name: "S1 RAILING",
+          storey_global_id: "S2",
+          polygon: [
+            { x: 0.5, y: 1.88 },
+            { x: 1.1, y: 1.88 },
+            { x: 1.1, y: 2.16 },
+            { x: 0.5, y: 2.16 },
+          ],
+          incomplete: false,
+          method: "ifc_mesh_xy_hull",
+        },
+      ],
+      stairs: [
+        {
+          global_id: "ST_LO",
+          name: "Lower",
+          storey_global_id: "S1",
+          polygon: [
+            { x: -0.4, y: 0 },
+            { x: 0.4, y: 0 },
+            { x: 0.4, y: 2 },
+            { x: -0.4, y: 2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 0, y: 0, z: 0 },
+            { x: 0, y: 2, z: 3 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+        {
+          global_id: "ST_HI",
+          name: "Upper",
+          storey_global_id: "S2",
+          polygon: [
+            { x: 1.2, y: 0 },
+            { x: 2, y: 0 },
+            { x: 2, y: 2 },
+            { x: 1.2, y: 2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 1.6, y: 2, z: 3 },
+            { x: 1.6, y: 0, z: 6 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        { storeyId: "S1", points: [{ x: 0, y: 0 }] },
+        { storeyId: "S2", points: [{ x: 0.8, y: 2 }] },
+        { storeyId: "S3", points: [{ x: 1.6, y: 0 }] },
+      ],
+      graphNodeIds: ["stair:ST_LO", "stair:ST_HI"],
+      footprints: u,
+      modelBounds: { ...localBounds, maxY: 12 },
+    });
+    const stair = tubes!.find((s) => s.role === "stair");
+    assert.ok(stair);
+    // Plan Y lifts to Three -Z. Flights run y=0..2. The rail sits on the
+    // chord and sticks out to y=2.16, so the default bulge still clips it.
+    // A semicircle would reach y=2.8 (span 2.8).
+    const planY = stair!.points.map((p) => -p.z);
+    const span = Math.max(...planY) - Math.min(...planY);
+    assert.ok(span > 2.45, `curve should clear the railing, span=${span}`);
+    assert.ok(span < 2.78, `curve should stay under a semicircle, span=${span}`);
+  });
+
+  it("follows the full turning walk when a short kerb is the graph node", () => {
+    const doc: FootprintsDocument = {
+      schema_version: "1.0",
+      model_id: "t",
+      coordinate_system: "ifc_world_xy_metres",
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 3 },
+      ],
+      spaces: [],
+      doors: [],
+      stairs: [
+        {
+          global_id: "SHORT",
+          name: "Kerb",
+          storey_global_id: "S1",
+          polygon: [
+            { x: -0.3, y: 0 },
+            { x: 0.3, y: 0 },
+            { x: 0.3, y: 2 },
+            { x: -0.3, y: 2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 0, y: 0, z: 0.1 },
+            { x: 0, y: 2, z: 1.2 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+        {
+          global_id: "FULL",
+          name: "S1 LANDING",
+          storey_global_id: "S1",
+          polygon: [
+            { x: -0.4, y: -0.2 },
+            { x: 3.2, y: -0.2 },
+            { x: 3.2, y: 2.2 },
+            { x: -0.4, y: 2.2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 0, y: 0, z: 0.1 },
+            { x: 0, y: 2, z: 1.3 },
+            { x: 3, y: 2, z: 1.7 },
+            { x: 3, y: 0, z: 2.95 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        { storeyId: "S1", points: [{ x: 0, y: 0 }] },
+        { storeyId: "S2", points: [{ x: 3, y: 0 }] },
+      ],
+      graphNodeIds: ["stair:SHORT"],
+      footprints: doc,
+      modelBounds: { ...localBounds, maxY: 12, maxX: 30 },
+    });
+    const stair = tubes!.find((s) => s.role === "stair");
+    assert.ok(stair);
+    const xs = stair!.points.map((p) => p.x);
+    assert.ok(Math.max(...xs) - Math.min(...xs) > 2, "the shaft should follow the turning walk");
+  });
+
+  it("keeps the landing curve flatter than a semicircle", () => {
+    const pad = halfTurnLanding({ spaceMaxY: 6, wall: null });
+    pad.stairs!.push({
+      global_id: "LAND",
+      name: "Landing",
+      storey_global_id: "S2",
+      polygon: [
+        { x: -0.6, y: 1.5 },
+        { x: 3.8, y: 1.5 },
+        { x: 3.8, y: 3.4 },
+        { x: -0.6, y: 3.4 },
+      ],
+      incomplete: false,
+      method: "ifc_placement_bbox",
+    });
+    const span = landingPlanSpan(pad);
+    // Tips are 3.2 m apart at y=2. A semicircle would reach about y=3.6
+    // (span 3.6). The default curve peaks near y=2.67.
+    assert.ok(span > 2.4, `curve should bulge past the flight tips, span=${span}`);
+    assert.ok(span < 2.9, `curve should stay under a semicircle, span=${span}`);
+  });
+
+  it("flattens the landing curve to stay off an outer wall", () => {
+    const pad = halfTurnLanding({
+      spaceMaxY: 6,
+      wall: [
+        { x: -0.2, y: 2.85 },
+        { x: 3.6, y: 2.85 },
+        { x: 3.6, y: 4.2 },
+        { x: -0.2, y: 4.2 },
+      ],
+    });
+    const span = landingPlanSpan(pad);
+    // Default bulge reaches about y=2.67 and clips the wall at y=2.85.
+    // A semicircle would reach about y=3.6. The curve flattens until it clears.
+    assert.ok(span > 2.3, `curve should still bend, span=${span}`);
+    assert.ok(span < 2.64, `curve should flatten off the wall, span=${span}`);
+  });
+
+  it("chains both rounds when one storey is taller than a flight", () => {
+    const tall: FootprintsDocument = {
+      schema_version: "1.0",
+      model_id: "t",
+      coordinate_system: "ifc_world_xy_metres",
+      storeys: [
+        { global_id: "S1", name: "L1", elevation: 0 },
+        { global_id: "S2", name: "L2", elevation: 6 },
+      ],
+      spaces: [],
+      doors: [],
+      stairs: [
+        {
+          global_id: "FL_LO",
+          name: "Lower",
+          storey_global_id: "S1",
+          polygon: [
+            { x: -0.3, y: 0 },
+            { x: 0.3, y: 0 },
+            { x: 0.3, y: 2 },
+            { x: -0.3, y: 2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 0, y: 0, z: 0.2 },
+            { x: 0, y: 2, z: 2.8 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+        {
+          global_id: "FL_HI",
+          name: "Upper",
+          storey_global_id: "S1",
+          polygon: [
+            { x: 1.9, y: 0 },
+            { x: 2.5, y: 0 },
+            { x: 2.5, y: 2 },
+            { x: 1.9, y: 2 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 2.2, y: 2, z: 3.1 },
+            { x: 2.2, y: 0, z: 5.8 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+        {
+          global_id: "LAND",
+          name: "Landing",
+          storey_global_id: "S1",
+          polygon: [
+            { x: -0.5, y: 1.5 },
+            { x: 2.8, y: 1.5 },
+            { x: 2.8, y: 3.3 },
+            { x: -0.5, y: 3.3 },
+          ],
+          incomplete: false,
+          method: "ifc_placement_bbox",
+          walk_path: [
+            { x: 0, y: 0, z: 0.2 },
+            { x: 0, y: 2, z: 2.8 },
+          ],
+          walk_path_method: "mesh_tread_slices",
+        },
+      ],
+    };
+    const tubes = buildNavmeshRouteTubePolylines({
+      segments: [
+        { storeyId: "S2", points: [{ x: 0, y: 0 }] },
+        { storeyId: "S1", points: [{ x: 2.2, y: 0 }] },
+      ],
+      graphNodeIds: ["stair:FL_LO"],
+      footprints: tall,
+      modelBounds: { ...localBounds, maxY: 12 },
+    });
+    const stair = tubes!.find((s) => s.role === "stair");
+    assert.ok(stair);
+    const height = Math.max(...stair!.points.map((p) => p.y)) - Math.min(...stair!.points.map((p) => p.y));
+    assert.ok(height > 4, `both rounds should climb the storey, height=${height}`);
+    const xs = stair!.points.map((p) => p.x);
+    assert.ok(Math.max(...xs) - Math.min(...xs) > 1.5, "the upper flight should stay in the shaft");
+    assert.equal(tubes!.filter((s) => s.role === "floor").length, 2);
   });
 
   it("lifts Nordic-style survey elevations onto the mesh (not mm crush)", () => {

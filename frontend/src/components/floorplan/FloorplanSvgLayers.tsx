@@ -1,8 +1,8 @@
-import { memo, useId, useMemo } from "react";
+import { memo, useId, useMemo, type ReactNode } from "react";
 import { buildDoorGlyph } from "@/lib/door-symbol";
 import { buildDistanceHeatGrid, DISTANCE_CIRCLE_RADIUS_M } from "@/lib/distance-heat-grid";
 import { renderEvacuationHeatTextureDataUrl, type HeatSample } from "@/lib/evacuation-heat-texture";
-import { smoothPolylinePathD, type Point2 } from "@/lib/floorplan-camera";
+import { cornerPolyline, portalCircleRadius, smoothPolylinePathD, type Point2 } from "@/lib/floorplan-camera";
 import type {
   DoorPortal,
   FurnitureFootprint,
@@ -344,14 +344,12 @@ export function MapPin({
 
 function StairOverlays({
   stairs,
-  excludedNodeIds,
   selectedStairIds,
   focusedElementId,
   roomStroke,
   selectedStroke,
 }: {
   stairs: StairFootprint[];
-  excludedNodeIds: ReadonlySet<string>;
   selectedStairIds: ReadonlySet<string>;
   focusedElementId: string | null;
   roomStroke: number;
@@ -362,7 +360,6 @@ function StairOverlays({
     <>
       {stairs.map((s) => {
         const clipId = `${stairClipPrefix}-${s.global_id}`;
-        const excluded = excludedNodeIds.has(`stair:${s.global_id}`);
         const selected = selectedStairIds.has(s.global_id);
         const focused = focusedElementId === `stair:${s.global_id}`;
         const sw = selected ? selectedStroke * (focused ? 2.2 : 1) : roomStroke * 1.4;
@@ -376,26 +373,15 @@ function StairOverlays({
             <path
               d={polygonPathD(s.polygon)}
               fill={
-                selected && !excluded
+                selected
                   ? `color-mix(in oklch, var(--selection) ${focused ? 70 : 22}%, transparent)`
                   : "none"
               }
               stroke={selected ? "var(--selection)" : "var(--stair-glyph)"}
               strokeWidth={sw}
-              strokeDasharray={excluded ? `${sw * 3} ${sw * 2}` : undefined}
-              opacity={excluded ? 0.6 : 1}
-              className={
-                focused
-                  ? excluded
-                    ? "selection-glow-stroke"
-                    : "selection-glow"
-                  : undefined
-              }
+              className={focused ? "selection-glow" : undefined}
             >
-              <title>
-                {(s.name ? `Stair: ${s.name}` : "Stair") +
-                  (excluded ? " (removed — restore from Control)" : "")}
-              </title>
+              <title>{s.name ? `Stair: ${s.name}` : "Stair"}</title>
             </path>
             <path
               d={stairTreadLinesD(s.polygon, STAIR_TREAD_SPACING_M)}
@@ -404,7 +390,6 @@ function StairOverlays({
               strokeWidth={roomStroke * 0.8}
               clipPath={`url(#${clipId})`}
               className="pointer-events-none"
-              opacity={excluded ? 0.6 : 1}
             />
           </g>
         );
@@ -412,6 +397,265 @@ function StairOverlays({
     </>
   );
 }
+
+const StairOverlaysMemo = memo(StairOverlays);
+
+/**
+ * Dashed mark for rooms and stairs that were removed. Only those shapes are
+ * created, so a one-room removal does not rebuild walls, furniture, or the
+ * other rooms.
+ */
+const ExcludedMarks = memo(function ExcludedMarks({
+  spaces,
+  stairs,
+  excludedNodeIds,
+  roomStroke,
+  showSpaces,
+  showStairs,
+}: {
+  spaces: SpaceFootprint[];
+  stairs: StairFootprint[];
+  excludedNodeIds: ReadonlySet<string>;
+  roomStroke: number;
+  showSpaces: boolean;
+  showStairs: boolean;
+}) {
+  if (excludedNodeIds.size === 0) return null;
+  const marks: ReactNode[] = [];
+  if (showSpaces) {
+    for (const s of spaces) {
+      if (!excludedNodeIds.has(`space:${s.global_id}`)) continue;
+      marks.push(
+        <path
+          key={`ex:${s.global_id}`}
+          d={spacePathD(s.polygon, s.holes)}
+          fill="rgba(148,163,184,0.12)"
+          fillRule="evenodd"
+          stroke="#64748b"
+          strokeWidth={roomStroke}
+          strokeDasharray={`${roomStroke * 3} ${roomStroke * 2}`}
+          opacity={0.6}
+          className="pointer-events-none"
+        >
+          <title>{(s.name || s.global_id) + " (excluded — right-click to restore)"}</title>
+        </path>,
+      );
+    }
+  }
+  if (showStairs) {
+    for (const s of stairs) {
+      if (!excludedNodeIds.has(`stair:${s.global_id}`)) continue;
+      const sw = roomStroke * 1.4;
+      marks.push(
+        <path
+          key={`ex-stair:${s.global_id}`}
+          d={polygonPathD(s.polygon)}
+          fill="none"
+          stroke="var(--stair-glyph)"
+          strokeWidth={sw}
+          strokeDasharray={`${sw * 3} ${sw * 2}`}
+          opacity={0.6}
+          className="pointer-events-none"
+        >
+          <title>
+            {(s.name ? `Stair: ${s.name}` : "Stair") + " (removed — restore from Control)"}
+          </title>
+        </path>,
+      );
+    }
+  }
+  return marks.length ? <>{marks}</> : null;
+});
+
+const PlanFurniture = memo(function PlanFurniture({
+  furniture,
+  roomStroke,
+  passive,
+}: {
+  furniture: FurnitureFootprint[];
+  roomStroke: number;
+  passive?: boolean;
+}) {
+  return (
+    <>
+      {furniture.map((item) => (
+        <path
+          key={`furniture:${item.global_id}`}
+          d={furniturePathD(item)}
+          fill={FURNITURE_FILL}
+          fillOpacity={0.55}
+          fillRule="evenodd"
+          stroke={FURNITURE_STROKE}
+          strokeWidth={roomStroke}
+          className={passive ? "pointer-events-none" : undefined}
+        >
+          <title>{item.name ? `Furniture: ${item.name}` : "Furniture"}</title>
+        </path>
+      ))}
+    </>
+  );
+});
+
+/**
+ * Walls, rooms, stairs, furniture, and doors. Exclusion is not a prop: a
+ * removal must not rebuild this drawing. {@link ExcludedMarks} paints the dash.
+ */
+const IfcSceneLayers = memo(function IfcSceneLayers({
+  layers,
+  walls,
+  furniture,
+  spaces,
+  doors,
+  palette,
+  roomStroke,
+  markerBase,
+  doorR,
+  doorGlyphStroke,
+}: {
+  layers: Record<PlanLayer, boolean>;
+  walls: WallFootprint[];
+  furniture: FurnitureFootprint[];
+  spaces: SpaceFootprint[];
+  doors: DoorPortal[];
+  palette: FloorplanPalette;
+  roomStroke: number;
+  markerBase: number;
+  doorR: number;
+  doorGlyphStroke: number;
+}) {
+  return (
+    <>
+      {layers.walls
+        ? walls.map((w) => (
+            <path
+              key={`wall:${w.global_id}`}
+              d={polygonPathD(w.polygon)}
+              fill={palette.wall}
+              stroke={palette.wallStroke}
+              strokeWidth={roomStroke}
+            >
+              <title>{w.name ? `Wall: ${w.name}` : "Wall"}</title>
+            </path>
+          ))
+        : null}
+      {layers.walls && layers.doors
+        ? doors.map((d) => {
+            // Punches a visual gap in the wall poché at each door
+            // opening — walls are a convex hull with no real
+            // subtraction, so this just paints the canvas colour back
+            // over the wall line where the doorway actually is.
+            if (!d.polygon || d.polygon.length < 3) return null;
+            return (
+              <path
+                key={`wallgap:${d.global_id}`}
+                d={polygonPathD(scalePolygon(d.polygon, 1.6))}
+                fill={palette.canvasBg}
+                stroke="none"
+              />
+            );
+          })
+        : null}
+      {layers.spaces
+        ? spaces.map((s) => {
+            const c = polygonCentroid(s.polygon);
+            return (
+              <g key={s.global_id}>
+                <path
+                  d={spacePathD(s.polygon, s.holes)}
+                  fill="rgba(148,163,184,0.35)"
+                  fillRule="evenodd"
+                  stroke="#64748b"
+                  strokeWidth={roomStroke}
+                >
+                  <title>{s.name || s.global_id}</title>
+                </path>
+                {layers.labels && s.name ? (
+                  <g transform={`translate(${c.x} ${c.y})`}>
+                    <text
+                      transform="scale(1,-1)"
+                      textAnchor="middle"
+                      dominantBaseline="middle"
+                      fontSize={markerBase * 0.013}
+                      fill={palette.label}
+                      opacity={0.85}
+                      className="pointer-events-none select-none"
+                    >
+                      {s.name}
+                    </text>
+                  </g>
+                ) : null}
+              </g>
+            );
+          })
+        : null}
+      {layers.furniture ? <PlanFurniture furniture={furniture} roomStroke={roomStroke} /> : null}
+      {layers.doors
+        ? doors.map((d) => {
+            const glyph =
+              d.segment.length === 2 && d.normal
+                ? buildDoorGlyph([d.segment[0]!, d.segment[1]!], d.normal, d.operation_type)
+                : null;
+            if (glyph) {
+              return (
+                <g key={d.global_id}>
+                  {glyph.arcs.map((arc, i) => (
+                    <path
+                      key={`arc:${i}`}
+                      d={arc}
+                      fill="none"
+                      stroke="var(--door-glyph)"
+                      strokeWidth={doorGlyphStroke}
+                      strokeDasharray={`${markerBase * 0.0025} ${markerBase * 0.002}`}
+                    />
+                  ))}
+                  {glyph.leaves.map((leaf, i) => (
+                    <path
+                      key={`leaf:${i}`}
+                      d={leaf}
+                      fill="none"
+                      stroke="var(--door-glyph)"
+                      strokeWidth={doorGlyphStroke}
+                      strokeLinecap="round"
+                    />
+                  ))}
+                  <title>{(d.name || d.global_id) + ` (${glyph.kind.replace("_", " ")})`}</title>
+                </g>
+              );
+            }
+            const poly = d.polygon && d.polygon.length >= 3 ? d.polygon : null;
+            if (poly) {
+              const dPath =
+                poly.map((p, i) => `${i === 0 ? "M" : "L"}${p.x} ${p.y}`).join(" ") + " Z";
+              return (
+                <path
+                  key={d.global_id}
+                  d={dPath}
+                  fill="var(--door-glyph)"
+                  fillOpacity={0.85}
+                  stroke="none"
+                >
+                  <title>{d.name || d.global_id}</title>
+                </path>
+              );
+            }
+            if (!d.point) return null;
+            return (
+              <circle
+                key={d.global_id}
+                cx={d.point.x}
+                cy={d.point.y}
+                r={doorR}
+                fill="var(--door-glyph)"
+                stroke="none"
+              >
+                <title>{d.name || d.global_id}</title>
+              </circle>
+            );
+          })
+        : null}
+    </>
+  );
+});
 
 export type FloorplanSvgLayersProps = {
   planDisplayMode: "ifc" | "navmesh";
@@ -511,11 +755,34 @@ function FloorplanSvgLayersImpl({
   // useId()'s colons are valid in a url(#...) fragment reference, but
   // stripped anyway to sidestep any doubt rather than rely on that.
   const heatClipId = `evac-heat-clip-${useId().replace(/[^a-zA-Z0-9-]/g, "")}`;
-  const routeD = smoothPolylinePathD(pathPoints);
+  const routeD = smoothPolylinePathD(cornerPolyline(pathPoints));
   const portalLoad = evacuationLoad?.portalLoad ?? null;
   const stairNodes = evacuationLoad?.stairNodes ?? [];
   const regionDistanceToExit = evacuationLoad?.regionDistanceToExit ?? null;
   const unreachableSpaceIds = evacuationLoad?.unreachableSpaceIds ?? null;
+  const portalLinkedSpaces = useMemo(() => {
+    if (!focusedElementId?.startsWith("portal:") || !storeyNavmesh) {
+      return { spaces: [] as SpaceFootprint[], color: PORTAL_COLORS.door };
+    }
+    const portalId = focusedElementId.slice("portal:".length);
+    const portal = storeyNavmesh.portals.find((p) => p.id === portalId);
+    if (!portal) return { spaces: [] as SpaceFootprint[], color: PORTAL_COLORS.door };
+    const wanted = new Set<string>();
+    for (const id of [portal.spaceA, portal.spaceB]) {
+      if (!id) continue;
+      wanted.add(id.startsWith("space:") ? id.slice("space:".length) : id);
+    }
+    const color =
+      portal.kind === "exit"
+        ? PORTAL_COLORS.exit
+        : portal.kind === "space"
+          ? PORTAL_COLORS.spacePortal
+          : portal.inferred
+            ? PORTAL_COLORS.doorHeal
+            : PORTAL_COLORS.door;
+    if (wanted.size === 0) return { spaces: [] as SpaceFootprint[], color };
+    return { spaces: spaces.filter((s) => wanted.has(s.global_id)), color };
+  }, [focusedElementId, storeyNavmesh, spaces]);
   const unreachableSet = unreachableSpaceIds ? new Set(unreachableSpaceIds) : null;
 
   // Traffic is a blurred field around doors and stairs. Distance measures
@@ -620,168 +887,27 @@ function FloorplanSvgLayersImpl({
     <>
       {planDisplayMode === "ifc" ? (
         <>
-          {layers.walls
-            ? walls.map((w) => (
-                <path
-                  key={`wall:${w.global_id}`}
-                  d={polygonPathD(w.polygon)}
-                  fill={palette.wall}
-                  stroke={palette.wallStroke}
-                  strokeWidth={roomStroke}
-                >
-                  <title>{w.name ? `Wall: ${w.name}` : "Wall"}</title>
-                </path>
-              ))
-            : null}
-          {layers.walls && layers.doors
-            ? doors.map((d) => {
-                // Punches a visual gap in the wall poché at each door
-                // opening — walls are a convex hull with no real
-                // subtraction, so this just paints the canvas colour back
-                // over the wall line where the doorway actually is.
-                if (!d.polygon || d.polygon.length < 3) return null;
-                return (
-                  <path
-                    key={`wallgap:${d.global_id}`}
-                    d={polygonPathD(scalePolygon(d.polygon, 1.6))}
-                    fill={palette.canvasBg}
-                    stroke="none"
-                  />
-                );
-              })
-            : null}
-          {layers.spaces
-            ? spaces.map((s) => {
-                const c = polygonCentroid(s.polygon);
-                const excluded = excludedNodeIds.has(`space:${s.global_id}`);
-                return (
-                  <g key={s.global_id}>
-                    <path
-                      d={spacePathD(s.polygon, s.holes)}
-                      fill={excluded ? "rgba(148,163,184,0.12)" : "rgba(148,163,184,0.35)"}
-                      fillRule="evenodd"
-                      stroke="#64748b"
-                      strokeWidth={roomStroke}
-                      strokeDasharray={excluded ? `${roomStroke * 3} ${roomStroke * 2}` : undefined}
-                      opacity={excluded ? 0.6 : 1}
-                    >
-                      <title>
-                        {(s.name || s.global_id) +
-                          (excluded ? " (excluded — right-click to restore)" : "")}
-                      </title>
-                    </path>
-                    {layers.labels && s.name ? (
-                      <g transform={`translate(${c.x} ${c.y})`}>
-                        <text
-                          transform="scale(1,-1)"
-                          textAnchor="middle"
-                          dominantBaseline="middle"
-                          fontSize={markerBase * 0.013}
-                          fill={palette.label}
-                          opacity={0.85}
-                          className="pointer-events-none select-none"
-                        >
-                          {s.name}
-                        </text>
-                      </g>
-                    ) : null}
-                  </g>
-                );
-              })
-            : null}
+          <IfcSceneLayers
+            layers={layers}
+            walls={walls}
+            furniture={furniture}
+            spaces={spaces}
+            doors={doors}
+            palette={palette}
+            roomStroke={roomStroke}
+            markerBase={markerBase}
+            doorR={doorR}
+            doorGlyphStroke={doorGlyphStroke}
+          />
           {layers.stairs ? (
-            <StairOverlays
+            <StairOverlaysMemo
               stairs={stairs}
-              excludedNodeIds={excludedNodeIds}
               selectedStairIds={selectedStairIds}
               focusedElementId={focusedElementId}
               roomStroke={roomStroke}
               selectedStroke={selectedStroke}
             />
           ) : null}
-          {layers.furniture
-            ? furniture.map((item) => (
-                <path
-                  key={`furniture:${item.global_id}`}
-                  d={furniturePathD(item)}
-                  fill={FURNITURE_FILL}
-                  fillOpacity={0.55}
-                  fillRule="evenodd"
-                  stroke={FURNITURE_STROKE}
-                  strokeWidth={roomStroke}
-                >
-                  <title>{item.name ? `Furniture: ${item.name}` : "Furniture"}</title>
-                </path>
-              ))
-            : null}
-          {layers.doors
-            ? doors.map((d) => {
-                const glyph =
-                  d.segment.length === 2 && d.normal
-                    ? buildDoorGlyph([d.segment[0]!, d.segment[1]!], d.normal, d.operation_type)
-                    : null;
-                if (glyph) {
-                  return (
-                    <g key={d.global_id}>
-                      {glyph.arcs.map((arc, i) => (
-                        <path
-                          key={`arc:${i}`}
-                          d={arc}
-                          fill="none"
-                          stroke="var(--door-glyph)"
-                          strokeWidth={doorGlyphStroke}
-                          strokeDasharray={`${markerBase * 0.0025} ${markerBase * 0.002}`}
-                        />
-                      ))}
-                      {glyph.leaves.map((leaf, i) => (
-                        <path
-                          key={`leaf:${i}`}
-                          d={leaf}
-                          fill="none"
-                          stroke="var(--door-glyph)"
-                          strokeWidth={doorGlyphStroke}
-                          strokeLinecap="round"
-                        />
-                      ))}
-                      <title>
-                        {(d.name || d.global_id) + ` (${glyph.kind.replace("_", " ")})`}
-                      </title>
-                    </g>
-                  );
-                }
-                const poly = d.polygon && d.polygon.length >= 3 ? d.polygon : null;
-                if (poly) {
-                  const dPath =
-                    poly
-                      .map((p, i) => `${i === 0 ? "M" : "L"}${p.x} ${p.y}`)
-                      .join(" ") + " Z";
-                  return (
-                    <path
-                      key={d.global_id}
-                      d={dPath}
-                      fill="var(--door-glyph)"
-                      fillOpacity={0.85}
-                      stroke="none"
-                    >
-                      <title>{d.name || d.global_id}</title>
-                    </path>
-                  );
-                }
-                if (!d.point) return null;
-                return (
-                  <circle
-                    key={d.global_id}
-                    cx={d.point.x}
-                    cy={d.point.y}
-                    r={doorR}
-                    fill="var(--door-glyph)"
-                    stroke="none"
-                  >
-                    <title>{d.name || d.global_id}</title>
-                  </circle>
-                );
-              })
-            : null}
         </>
       ) : (
         <>
@@ -945,26 +1071,12 @@ function FloorplanSvgLayersImpl({
           })}
           {/* Furniture obstacles sit on top of regions so route pins aren't
               dropped onto desks that the grid treats as non-walkable. */}
-          {layers.furniture
-            ? furniture.map((item) => (
-                <path
-                  key={`furniture:${item.global_id}`}
-                  d={furniturePathD(item)}
-                  fill={FURNITURE_FILL}
-                  fillOpacity={0.55}
-                  fillRule="evenodd"
-                  stroke={FURNITURE_STROKE}
-                  strokeWidth={roomStroke}
-                  className="pointer-events-none"
-                >
-                  <title>{item.name ? `Furniture: ${item.name}` : "Furniture"}</title>
-                </path>
-              ))
-            : null}
+          {layers.furniture ? (
+            <PlanFurniture furniture={furniture} roomStroke={roomStroke} passive />
+          ) : null}
           {layers.stairs ? (
-            <StairOverlays
+            <StairOverlaysMemo
               stairs={stairs}
-              excludedNodeIds={excludedNodeIds}
               selectedStairIds={selectedStairIds}
               focusedElementId={focusedElementId}
               roomStroke={roomStroke}
@@ -976,6 +1088,7 @@ function FloorplanSvgLayersImpl({
             const selected = selectedPortalIds.has(p.id);
             const focused = focusedElementId === `portal:${p.id}`;
             const load = portalLoad?.get(p.id) ?? 0;
+            const markerR = portalCircleRadius(p, doorsByGlobalId, portalR);
             const kindLabel =
               p.kind === "exit"
                 ? "Exit"
@@ -988,13 +1101,15 @@ function FloorplanSvgLayersImpl({
               <g key={p.id}>
                 {/* Traffic is now shown by the heatmap texture itself (see
                     evacuationHeatTexture) — this marker always keeps its
-                    plain kind color/size, evacuation mode or not, so it
+                    plain kind color, evacuation mode or not, so it
                     reads as "what kind of portal" rather than competing
-                    with the field underneath as a second heat encoding. */}
+                    with the field underneath as a second heat encoding.
+                    Door and exit diameter is the leaf width. Space heals
+                    stay at the shared size. */}
                 <circle
                   cx={p.point.x}
                   cy={p.point.y}
-                  r={portalR}
+                  r={markerR}
                   fill={
                     blocked
                       ? PORTAL_COLORS.blocked
@@ -1021,10 +1136,10 @@ function FloorplanSvgLayersImpl({
                 </circle>
                 {blocked ? (
                   <line
-                    x1={p.point.x - portalR * 0.7}
-                    y1={p.point.y - portalR * 0.7}
-                    x2={p.point.x + portalR * 0.7}
-                    y2={p.point.y + portalR * 0.7}
+                    x1={p.point.x - markerR * 0.7}
+                    y1={p.point.y - markerR * 0.7}
+                    x2={p.point.x + markerR * 0.7}
+                    y2={p.point.y + markerR * 0.7}
                     stroke="#0f172a"
                     strokeWidth={doorStroke * 0.6}
                     strokeLinecap="round"
@@ -1035,7 +1150,7 @@ function FloorplanSvgLayersImpl({
                   <circle
                     cx={p.point.x}
                     cy={p.point.y}
-                    r={portalR + selectedStroke * 0.6}
+                    r={markerR + selectedStroke * 0.6}
                     fill="none"
                     stroke="var(--selection)"
                     strokeWidth={selectedStroke}
@@ -1046,7 +1161,7 @@ function FloorplanSvgLayersImpl({
                   <circle
                     cx={p.point.x}
                     cy={p.point.y}
-                    r={portalR + selectedStroke * 0.85}
+                    r={markerR + selectedStroke * 0.85}
                     fill="none"
                     stroke="var(--selection)"
                     strokeWidth={selectedStroke * 3.4}
@@ -1086,6 +1201,15 @@ function FloorplanSvgLayersImpl({
           })}
         </>
       )}
+
+      <ExcludedMarks
+        spaces={spaces}
+        stairs={stairs}
+        excludedNodeIds={excludedNodeIds}
+        roomStroke={roomStroke}
+        showSpaces={layers.spaces && planDisplayMode === "ifc"}
+        showStairs={layers.stairs}
+      />
 
       {layers.route && routeD ? (
         <path
@@ -1135,6 +1259,26 @@ function FloorplanSvgLayersImpl({
           color={isExitRoute ? "var(--route-emergency)" : "var(--route-normal)"}
         />
       ) : null}
+
+      {portalLinkedSpaces.spaces.map((space) => {
+        const excluded = excludedNodeIds.has(`space:${space.global_id}`);
+        const sw = selectedStroke;
+        const color = portalLinkedSpaces.color;
+        return (
+          <path
+            key={`portal-space:${space.global_id}`}
+            d={spacePathD(space.polygon, space.holes)}
+            fill={excluded ? "none" : `color-mix(in oklch, ${color} 48%, transparent)`}
+            fillRule="evenodd"
+            stroke={color}
+            strokeWidth={sw}
+            strokeDasharray={excluded ? `${sw * 3} ${sw * 2}` : undefined}
+            className="pointer-events-none"
+          >
+            <title>Joined by the focused portal: {space.name || space.global_id}</title>
+          </path>
+        );
+      })}
 
       {selectedSpaces.map((space) => {
         const focused = focusedElementId === `space:${space.global_id}`;

@@ -60,9 +60,21 @@ class GraphEdge(BaseModel):
 
 
 class GraphLiveRequest(BaseModel):
-    """Ephemeral geometry reheal; does not overwrite persisted graphs."""
+    """Geometry reheal. A finished result is written back to the geometry graph."""
 
     excluded_node_ids: list[str] = Field(default_factory=list)
+    """Nodes whose storeys must be rebuilt, without counting them as removed."""
+    focus_node_ids: list[str] = Field(default_factory=list)
+    """Browser generation. A newer one supersedes an in-flight reheal."""
+    client_gen: int = 0
+    """Rebuild every storey. A new file and Re-extract do this, not a reopen."""
+    full: bool = False
+
+
+class GraphLiveCancel(BaseModel):
+    """Stop live reheals older than this generation. Does not start a new one."""
+
+    client_gen: int
 
 
 class ConnectivityGraph(BaseModel):

@@ -27,6 +27,7 @@ import type { FragmentsModel } from "@thatopen/fragments";
 import type { ExportableGeometrySource } from "@/lib/live-scene-export";
 import { LEGEND } from "@/lib/legend-colors";
 import { roundSharpCorners3 } from "@/lib/tube-corners";
+import { buildNavmeshObjects } from "@/viewer/navmesh-batch";
 
 export type ViewerStatusKind = "info" | "error" | "loading";
 
@@ -391,6 +392,7 @@ export async function createThatOpenRuntime(
   const addTubeMesh = (
     points: Array<{ x: number; y: number; z: number }>,
     role: "floor" | "stair" = "floor",
+    pins?: Array<{ x: number; y: number; z: number }>,
   ) => {
     const simplified = simplifyPolyline(points, ROUTE_TUBE_MAX_POINTS);
     if (simplified.length < 2) return;
@@ -414,7 +416,7 @@ export async function createThatOpenRuntime(
     const shaped =
       role === "stair"
         ? chamferPolyline3(unique, TUBE_CHAMFER_MAX_ANGLE, TUBE_CHAMFER_INSET_M)
-        : roundSharpCorners3(unique).map((p) => new THREE.Vector3(p.x, p.y, p.z));
+        : roundSharpCorners3(unique, pins).map((p) => new THREE.Vector3(p.x, p.y, p.z));
     if (shaped.length < 2) return;
     const curve =
       role === "stair"
@@ -472,8 +474,9 @@ export async function createThatOpenRuntime(
       for (const seg of polylines as Array<{
         points: Array<{ x: number; y: number; z: number }>;
         role?: "floor" | "stair";
+        pins?: Array<{ x: number; y: number; z: number }>;
       }>) {
-        if (seg.points.length >= 2) addTubeMesh(seg.points, seg.role ?? "floor");
+        if (seg.points.length >= 2) addTubeMesh(seg.points, seg.role ?? "floor", seg.pins);
       }
     } else if (
       Array.isArray(polylines[0]) &&
@@ -671,18 +674,22 @@ export async function createThatOpenRuntime(
   };
 
   const clearNavmeshMeshes = () => {
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
     while (navmeshGroup.children.length) {
       const child = navmeshGroup.children[0]!;
       navmeshGroup.remove(child);
       child.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
-        if (mesh.geometry) mesh.geometry.dispose();
+        if (mesh.geometry) geometries.add(mesh.geometry);
         const mat = mesh.material;
         if (!mat) return;
-        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-        else mat.dispose();
+        if (Array.isArray(mat)) mat.forEach((m) => materials.add(m));
+        else materials.add(mat);
       });
     }
+    for (const geometry of geometries) geometry.dispose();
+    for (const material of materials) material.dispose();
   };
 
   const setIfcModelVisible = (visible: boolean) => {
@@ -722,90 +729,8 @@ export async function createThatOpenRuntime(
       return;
     }
 
-    const regionMat = new THREE.MeshBasicMaterial({
-      color: 0x94a3b8,
-      transparent: true,
-      opacity: 0.35,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const regionEdgeMat = new THREE.LineBasicMaterial({
-      color: 0x64748b,
-      transparent: true,
-      opacity: 0.95,
-    });
-
-    for (const region of data.regions) {
-      if (region.vertices.length < 3) continue;
-      const avgY =
-        region.vertices.reduce((s, v) => s + v.y, 0) / region.vertices.length;
-      const shape = new THREE.Shape();
-      const first = region.vertices[0]!;
-      shape.moveTo(first.x, -first.z);
-      for (let i = 1; i < region.vertices.length; i++) {
-        const v = region.vertices[i]!;
-        shape.lineTo(v.x, -v.z);
-      }
-      shape.closePath();
-      for (const hole of region.holes ?? []) {
-        if (hole.length < 3) continue;
-        const path = new THREE.Path();
-        path.moveTo(hole[0]!.x, -hole[0]!.z);
-        for (let i = 1; i < hole.length; i++) {
-          path.lineTo(hole[i]!.x, -hole[i]!.z);
-        }
-        path.closePath();
-        shape.holes.push(path);
-      }
-      const geom = new THREE.ShapeGeometry(shape);
-      const pos = geom.getAttribute("position");
-      for (let i = 0; i < pos.count; i++) {
-        // Shape is in X/–Z; lift onto storey plane (Three Y).
-        const x = pos.getX(i);
-        const zShape = pos.getY(i);
-        pos.setXYZ(i, x, avgY, -zShape);
-      }
-      pos.needsUpdate = true;
-      geom.computeVertexNormals();
-      const mesh = new THREE.Mesh(geom, regionMat.clone());
-      mesh.name = `navmesh-region:${region.id}`;
-      mesh.renderOrder = 2;
-      mesh.frustumCulled = false;
-      navmeshGroup.add(mesh);
-
-      const edgePts: number[] = [];
-      for (const v of region.vertices) {
-        edgePts.push(v.x, avgY + 0.02, v.z);
-      }
-      edgePts.push(first.x, avgY + 0.02, first.z);
-      const edgeGeom = new THREE.BufferGeometry();
-      edgeGeom.setAttribute(
-        "position",
-        new THREE.Float32BufferAttribute(edgePts, 3),
-      );
-      const edge = new THREE.Line(edgeGeom, regionEdgeMat.clone());
-      edge.frustumCulled = false;
-      navmeshGroup.add(edge);
-    }
-
-    for (const portal of data.portals) {
-      const hex =
-        portal.kind === "exit"
-          ? LEGEND.exit
-          : portal.kind === "space"
-            ? LEGEND.spaceHeal
-            : portal.inferred
-              ? LEGEND.doorHeal
-              : LEGEND.ifcDoor;
-      const color = parseInt(hex.replace("#", ""), 16);
-      const marker = new THREE.Mesh(
-        new THREE.SphereGeometry(0.25, 12, 10),
-        new THREE.MeshBasicMaterial({ color }),
-      );
-      marker.position.set(portal.point.x, portal.point.y + 0.15, portal.point.z);
-      marker.name = `navmesh-portal:${portal.id}`;
-      marker.frustumCulled = false;
-      navmeshGroup.add(marker);
+    for (const obj of buildNavmeshObjects(data.regions, data.portals)) {
+      navmeshGroup.add(obj);
     }
 
     navmeshGroup.visible = geometryDisplayMode === "navmesh";

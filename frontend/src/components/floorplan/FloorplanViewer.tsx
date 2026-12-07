@@ -27,10 +27,16 @@ import {
   type EvacuationLoadMarker,
 } from "@/state/infer-store";
 import { continuousPolylineForStorey, pointInPolygon, pointInSpace } from "@/lib/geometric-path";
+import { useElapsedSeconds } from "@/lib/use-elapsed-seconds";
 import { toDisplayGraph } from "@/lib/graph-layout";
 import type { ConnectivityGraph } from "@/types/graph";
 import { maxBuildingWalkMetres } from "@/lib/distance-heat-grid";
-import { buildStoreyNavmesh, regionAtPoint, type BuildingEvacuationLoadResult } from "@/lib/navmesh";
+import {
+  buildStoreyNavmesh,
+  omitExcludedFromStoreyNavmesh,
+  regionAtPoint,
+  type BuildingEvacuationLoadResult,
+} from "@/lib/navmesh";
 import { computeBuildingEvacuationLoadAsync } from "@/lib/navmesh-worker-client";
 import type { FootprintsDocument, Point2D, SpaceFootprint, StairFootprint } from "@/types/footprints";
 import {
@@ -38,6 +44,7 @@ import {
   normalizeElevationsToMetres,
 } from "@/lib/storey-elevations";
 import {
+  coordinationElevationMatchesStoreys,
   ifcElevationFromThree,
   planHeadingFromThree,
   planTranslationFromCentres,
@@ -56,6 +63,7 @@ import {
   clientDeltaToPan,
   clientToView,
   nearestPortalWithin,
+  portalCircleRadius,
   normalizeRotation,
   panDeltaForRotationAt,
   panDeltaForZoomAt,
@@ -67,7 +75,7 @@ import {
   type Point2,
 } from "@/lib/floorplan-camera";
 import { cn } from "@/lib/utils";
-import { GLASS } from "@/lib/floating-panel";
+import { GLASS, LIST_ROW_HOVER } from "@/lib/floating-panel";
 import { useAppTheme, type AppTheme } from "@/hooks/use-app-theme";
 import type { GraphNode } from "@/types/graph";
 import {
@@ -112,7 +120,7 @@ const DEFAULT_PLAN_LAYERS: Record<PlanLayer, boolean> = {
   stairs: true,
   furniture: true,
   route: true,
-  labels: true,
+  labels: false,
 };
 
 /** Google-Maps-style facing cone in plan metres (Y-up world, no SVG rotate). */
@@ -279,6 +287,13 @@ export function FloorplanViewer({ className }: { className?: string }) {
     footprintsDocument,
     entitiesExtract,
     connectivityGraph,
+    backendModelId,
+    setConnectivityGraphOnly,
+    geometryBusy,
+    setGeometryBusy,
+    recalcMode,
+    recalcNonce,
+    setRecalcPending,
     connectivityRoute,
     navmeshRoute,
     setNavmeshRoute,
@@ -321,7 +336,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
   // render — it never stopped the synchronous call itself from blocking.
   const [isEvacuationLoadPending, setIsEvacuationLoadPending] = useState(false);
 
-  const [planDisplayMode, setPlanDisplayMode] = useState<PlanDisplayMode>("ifc");
+  const [planDisplayMode, setPlanDisplayMode] = useState<PlanDisplayMode>("navmesh");
   /** "route": click two points. "exit": click one point, auto-route to the nearest exit. */
   const [navmeshPickMode, setNavmeshPickMode] = useState<"route" | "exit">("route");
   /** Brief feedback for a right-click that missed every region. */
@@ -377,6 +392,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
     navmeshPathNote,
     isExitRoute,
     setIsExitRoute,
+    releaseRouteHold,
     allStoreyNavmeshes,
     clearNavmeshRoute,
     navmeshBusy,
@@ -384,6 +400,9 @@ export function FloorplanViewer({ className }: { className?: string }) {
     footprintsId,
     footprintsDocument,
     connectivityGraph,
+    backendModelId,
+    setConnectivityGraphOnly,
+    setGeometryBusy,
     excludedNodeIds,
     excludedEdgeIds,
     navmeshRoute,
@@ -392,7 +411,15 @@ export function FloorplanViewer({ className }: { className?: string }) {
     setBlockedPortalIds,
     blockedSpaceIds,
     setBlockedSpaceIds,
+    recalcMode,
+    recalcNonce,
+    setRecalcPending,
   });
+  const geometrySeconds = useElapsedSeconds(geometryBusy);
+  const navmeshSeconds = useElapsedSeconds(navmeshBusy);
+  const evacSeconds = useElapsedSeconds(isEvacuationLoadPending);
+  const releaseRouteHoldRef = useRef(releaseRouteHold);
+  releaseRouteHoldRef.current = releaseRouteHold;
 
   const storeys = useMemo(() => {
     const fromFp = footprintsDocument?.storeys ?? [];
@@ -552,17 +579,15 @@ export function FloorplanViewer({ className }: { className?: string }) {
   const useMeshElevation = useMemo(() => {
     if (!viewerCoordInverse || viewerCoordInverse.length < 16) return true;
     if (!viewerModelBounds || !storeysMetres.length) return false;
-    // Probe the mesh floor and ceiling through the matrix; if neither lands in
-    // a storey band, the matrix Z pack is unusable for this model.
-    const probes = [viewerModelBounds.minY, viewerModelBounds.maxY].map((y) =>
-      threeToIfcPlanResolved(
-        { x: 0, y, z: 0 },
-        viewerCoordInverse,
-        null,
-        coordAxisFrame,
-      ).elevation,
+    // Trust the matrix height when an interior sample lands on a storey.
+    // The floor and roof themselves sit outside every band, so probing only
+    // those made a tall origin-shifted model look one storey low.
+    return !coordinationElevationMatchesStoreys(
+      viewerCoordInverse,
+      viewerModelBounds,
+      storeysMetres,
+      coordAxisFrame,
     );
-    return !probes.some((e) => storeyIdForElevation(storeysMetres, e) != null);
   }, [viewerCoordInverse, viewerModelBounds, storeysMetres, coordAxisFrame]);
 
   /**
@@ -837,21 +862,19 @@ export function FloorplanViewer({ className }: { className?: string }) {
     return set;
   }, [selectedElementIds]);
 
-  const storeyNavmesh = useMemo(() => {
+  // Built once per floor. A removal filters this copy; it does not rebuild it.
+  // buildStoreyNavmesh walks every link in the building.
+  const storeyNavmeshBase = useMemo(() => {
     if (!footprintsDocument || !connectivityGraph || !displayStoreyId) {
       return null;
     }
-    return buildStoreyNavmesh(footprintsDocument, connectivityGraph, displayStoreyId, {
-      excludedNodeIds,
-      excludedEdgeIds,
-    });
-  }, [
-    footprintsDocument,
-    connectivityGraph,
-    displayStoreyId,
-    excludedNodeIds,
-    excludedEdgeIds,
-  ]);
+    return buildStoreyNavmesh(footprintsDocument, connectivityGraph, displayStoreyId);
+  }, [footprintsDocument, connectivityGraph, displayStoreyId]);
+
+  const storeyNavmesh = useMemo(
+    () => omitExcludedFromStoreyNavmesh(storeyNavmeshBase, excludedNodeIds, excludedEdgeIds),
+    [storeyNavmeshBase, excludedNodeIds, excludedEdgeIds],
+  );
 
   // Only computed while the overlay is actually on — it's a Dijkstra run
   // over the *whole building's* portal graph, not a one-off route. Shares
@@ -1149,9 +1172,6 @@ export function FloorplanViewer({ className }: { className?: string }) {
   // Pin bulb ≈ 1.3× portal diameter — tip-to-top ~2× that.
   const pinScale = portalR * 2.5;
   const pinHitR = Math.max(pinScale * 1.4, portalR * 2.2);
-  // Match the drawn circle closely — *2.5 made dense door clusters steal
-  // room clicks and felt larger than the marker itself.
-  const portalHitR = portalR * 1.1;
 
   const navmeshPickRef = useRef({
     enabled: false as boolean,
@@ -1170,7 +1190,8 @@ export function FloorplanViewer({ className }: { className?: string }) {
     hasEnd: false as boolean,
     hasRoute: false as boolean,
     pinHitR: 1,
-    portalHitR: 1,
+    portalR: 1,
+    doorsByGlobalId: new Map() as ReadonlyMap<string, { segment?: readonly { x: number; y: number }[] }>,
     storeyId: "" as string,
     excludedNodeIds: new Set<string>() as ReadonlySet<string>,
     showStairs: true as boolean,
@@ -1187,7 +1208,8 @@ export function FloorplanViewer({ className }: { className?: string }) {
     hasEnd: navmeshRoute?.end != null,
     hasRoute: navmeshRoute != null,
     pinHitR,
-    portalHitR,
+    portalR,
+    doorsByGlobalId,
     storeyId: displayStoreyId ?? "",
     excludedNodeIds,
     showStairs: layers.stairs,
@@ -1313,6 +1335,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
     };
 
     const placeNavmeshPin = (clientX: number, clientY: number) => {
+      releaseRouteHoldRef.current();
       const pick = navmeshPickRef.current;
       if (!pick.enabled || !pick.mesh || !pick.storeyId) return;
       // Route mode locks after two clicks (clear to restart); exit mode is a
@@ -1545,7 +1568,9 @@ export function FloorplanViewer({ className }: { className?: string }) {
         const svg = svgRef.current;
         if (!bounds || !svg) return;
         const world = clientToView(e.clientX, e.clientY, svg, bounds, cameraRef.current);
-        const portal = nearestPortalWithin(pick.mesh.portals, world, pick.portalHitR);
+        const portal = nearestPortalWithin(pick.mesh.portals, world, (p) => {
+          return portalCircleRadius(p, pick.doorsByGlobalId, pick.portalR) * 1.1;
+        });
         if (portal) {
           const pending = pendingHazardSelectRef.current;
           if (pending && pending.kind === "portal" && pending.id === portal.id) {
@@ -1822,7 +1847,7 @@ export function FloorplanViewer({ className }: { className?: string }) {
                     Traffic
                     {evacuationOverlay === "traffic" && isEvacuationLoadPending ? (
                       <span className="text-[10px] font-normal text-muted-foreground">
-                        computing…
+                        computing… {evacSeconds}s
                       </span>
                     ) : null}
                   </button>
@@ -1851,15 +1876,22 @@ export function FloorplanViewer({ className }: { className?: string }) {
                     Distance
                     {evacuationOverlay === "distance" && isEvacuationLoadPending ? (
                       <span className="text-[10px] font-normal text-muted-foreground">
-                        computing…
+                        computing… {evacSeconds}s
                       </span>
                     ) : null}
                   </button>
                 </>
               ) : null}
             </div>
+            {geometryBusy ? (
+              <p className="mt-1 text-[10px] text-muted-foreground">
+                Recalculating geometry… {geometrySeconds}s
+              </p>
+            ) : null}
             {navmeshBusy ? (
-              <p className="mt-1 text-[10px] text-muted-foreground">Recalculating navmesh…</p>
+              <p className="mt-1 text-[10px] text-muted-foreground">
+                Recalculating navmesh… {navmeshSeconds}s
+              </p>
             ) : null}
           </div>
 
@@ -2057,9 +2089,10 @@ export function FloorplanViewer({ className }: { className?: string }) {
                           setViewerFocusRequest({ point: entry.point, storeyId: entry.storeyId });
                         }}
                         className={cn(
-                          "flex w-full items-center gap-2 px-2.5 py-1 text-left transition-colors hover:bg-muted",
+                          "flex w-full items-center gap-2 px-2.5 py-1 text-left transition-colors",
+                          LIST_ROW_HOVER,
                           selectedElementIds.includes(entry.selectId)
-                            ? "bg-muted"
+                            ? "bg-selection/25"
                             : entry.storeyId === displayStoreyId
                               ? "bg-muted/50"
                               : "",

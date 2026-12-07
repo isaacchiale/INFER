@@ -63,6 +63,32 @@ export function toViewBox(v: PlanView) {
  * curve overshoots there into visible kinks. Purely a display curve: it
  * passes through every original point.
  */
+/**
+ * Drop samples that sit on a straight run. The walk mesh is stored about
+ * every 0.2 m so a tube cannot bow off it; the marching dashes only need
+ * the corners, or the dash offset repaints a curve with hundreds of bends.
+ * A turn under ~8° is still the same leg. Fillet samples on a tight corner
+ * stay, because each step there turns more than that.
+ */
+const CORNER_KEEP_RAD = (8 * Math.PI) / 180;
+
+export function cornerPolyline(points: Point2[]): Point2[] {
+  if (points.length <= 2) return points.slice();
+  const out: Point2[] = [points[0]!];
+  for (let i = 1; i < points.length - 1; i++) {
+    const a = out[out.length - 1]!;
+    const b = points[i]!;
+    const c = points[i + 1]!;
+    const h1 = Math.atan2(b.y - a.y, b.x - a.x);
+    const h2 = Math.atan2(c.y - b.y, c.x - b.x);
+    let turn = Math.abs(h2 - h1);
+    if (turn > Math.PI) turn = 2 * Math.PI - turn;
+    if (turn >= CORNER_KEEP_RAD) out.push(b);
+  }
+  out.push(points[points.length - 1]!);
+  return out;
+}
+
 export function smoothPolylinePathD(points: Point2[]): string {
   const n = points.length;
   if (n < 2) return "";
@@ -278,17 +304,42 @@ export function clientDeltaToPan(
   return { x: dxClient / fit, y: -(dyClient / fit) };
 }
 
+/**
+ * Drawn radius of a navmesh portal, in metres.
+ * Doors and exits use half the door leaf, so the circle's diameter is the
+ * opening. Space heals stay at `standardR`. A door with no measured leaf
+ * falls back to that same size.
+ */
+export function portalCircleRadius(
+  portal: { kind: "door" | "space" | "exit"; doorGlobalId: string | null },
+  doorsByGlobalId: ReadonlyMap<string, { segment?: readonly Point2[] }>,
+  standardR: number,
+): number {
+  if (portal.kind === "space") return standardR;
+  const segment = portal.doorGlobalId
+    ? doorsByGlobalId.get(portal.doorGlobalId)?.segment
+    : undefined;
+  if (segment && segment.length >= 2) {
+    const a = segment[0]!;
+    const b = segment[1]!;
+    const width = Math.hypot(b.x - a.x, b.y - a.y);
+    if (Number.isFinite(width) && width > 0) return width / 2;
+  }
+  return standardR;
+}
+
 /** Nearest of `portals` to `point` within `maxDist` (world units), for click hit-testing. */
 export function nearestPortalWithin<T extends { point: Point2 }>(
   portals: readonly T[],
   point: Point2,
-  maxDist: number,
+  maxDist: number | ((portal: T) => number),
 ): T | null {
   let best: T | null = null;
-  let bestDist = maxDist;
+  let bestDist = Infinity;
   for (const p of portals) {
+    const limit = typeof maxDist === "function" ? maxDist(p) : maxDist;
     const d = Math.hypot(p.point.x - point.x, p.point.y - point.y);
-    if (d <= bestDist) {
+    if (d <= limit && d < bestDist) {
       bestDist = d;
       best = p;
     }

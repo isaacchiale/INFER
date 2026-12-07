@@ -153,6 +153,7 @@
    *
  *   IFC door = muted amber · Door heal = pink · Space heal = green ·
  *   Stair = purple · Exit = red · Route = blue · Selected = sky
+ *   Portal's rooms = yellow
  */
   --portal-door: oklch(0.7686 0.1647 70.08); /* #F59E0B muted amber */
   --portal-door-heal: oklch(0.6794 0.1177 346.32); /* #CC79A7 Okabe pink */
@@ -161,6 +162,7 @@
   --door-glyph: oklch(0.7686 0.1647 70.08); /* same as IFC door muted amber */
   --stair-glyph: oklch(0.5413 0.2466 293.01); /* #7c3aed */
   --selection: oklch(0.757 0.112 230.5); /* #56B4E9 Okabe sky */
+  --portal-attached: oklch(0.91 0.18 105); /* #F0E442 Okabe yellow */
   --furniture-fill: oklch(0.92 0.045 92); /* #F3E6C4 cream */
   --furniture-stroke: oklch(0.74 0.055 80); /* #C4A36A tan edge */
   /*

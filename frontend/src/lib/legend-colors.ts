@@ -22,6 +22,8 @@ export const LEGEND = {
   /** Selected room / node fill (sky — not route blue). */
   selected: "#56B4E9",
   selectedFill: "#7DD3FC",
+  /** Rooms joined by the focused portal (Okabe yellow). */
+  portalAttached: "#F0E442",
   /** Soft-removed / blocked. */
   disabled: "#94A3B8",
   /** Furniture — cream, so it recedes against blue path / sky selection. */

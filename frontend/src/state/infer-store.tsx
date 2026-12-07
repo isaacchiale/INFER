@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,7 @@ import type { EntitiesExtract } from "@/api/models";
 import type { FootprintsDocument, Point2D } from "@/types/footprints";
 import type { ViewerCameraPose, ThreeAabb, Mat4Elements } from "@/lib/viewer-camera-pose";
 import type { ExportableGeometrySource } from "@/lib/live-scene-export";
+import { clearCachedEdits, loadExclusions, saveExclusions } from "@/lib/exclusion-cache";
 
 /** Pulls the live 3D pane's currently loaded geometry for a faithful export; see ThatOpenRuntime.getExportableObjects. */
 type ViewerExportFn = () => ExportableGeometrySource | null;
@@ -128,6 +130,21 @@ interface ModelDataState {
   /** Click-to-click navmesh path (floorplan + 3D tube). */
   navmeshRoute: NavmeshRoute | null;
   setNavmeshRoute: (route: NavmeshRoute | null) => void;
+  /** True while a removal is waiting on the server to recompute geometry links. */
+  geometryBusy: boolean;
+  setGeometryBusy: (busy: boolean) => void;
+  /**
+   * Auto starts a geometry reheal and navmesh rebuild after each remove.
+   * Manual waits until `requestRecalculation`.
+   */
+  recalcMode: "auto" | "manual";
+  setRecalcMode: (mode: "auto" | "manual") => void;
+  /** Bumped by the Recalculate button. The navmesh hook consumes it. */
+  recalcNonce: number;
+  requestRecalculation: () => void;
+  /** Exclusions are ahead of the last geometry or navmesh build. */
+  recalcPending: boolean;
+  setRecalcPending: (pending: boolean) => void;
   /** Building-wide evacuation load, in plan space — null when the heat map is off or nothing's loaded. See EvacuationLoadMarker. */
   evacuationLoadMarkers: EvacuationLoadMarker[] | null;
   setEvacuationLoadMarkers: (markers: EvacuationLoadMarker[] | null) => void;
@@ -154,6 +171,12 @@ interface ModelDataState {
     nodeIds: ReadonlySet<string>,
     edgeIds: ReadonlySet<string>,
   ) => void;
+  /**
+   * Bumped when re-extract wipes this model's removals and review ticks.
+   * The nested list reloads from the cleared cache; the model id itself stays.
+   */
+  modelRestartEpoch: number;
+  restartModelEdits: (modelId: string) => void;
   /** Session what-if: portals closed without Remove. */
   blockedPortalIds: ReadonlySet<string>;
   setBlockedPortalIds: (ids: Set<string> | ((prev: Set<string>) => Set<string>)) => void;
@@ -361,6 +384,17 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
   const [footprintsDocument, setFootprintsDocument] = useState<FootprintsDocument | null>(null);
   const [connectivityRoute, setConnectivityRoute] = useState<RouteResult | null>(null);
   const [navmeshRoute, setNavmeshRoute] = useState<NavmeshRoute | null>(null);
+  const [geometryBusy, setGeometryBusy] = useState(false);
+  const [recalcMode, setRecalcModeState] = useState<"auto" | "manual">("auto");
+  const [recalcNonce, setRecalcNonce] = useState(0);
+  const [recalcPending, setRecalcPending] = useState(false);
+  const [modelRestartEpoch, setModelRestartEpoch] = useState(0);
+  const setRecalcMode = useCallback((mode: "auto" | "manual") => {
+    setRecalcModeState(mode);
+  }, []);
+  const requestRecalculation = useCallback(() => {
+    setRecalcNonce((n) => n + 1);
+  }, []);
   const [evacuationLoadMarkers, setEvacuationLoadMarkers] = useState<
     EvacuationLoadMarker[] | null
   >(null);
@@ -437,6 +471,13 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const restartModelEdits = useCallback((modelId: string) => {
+    clearCachedEdits(modelId);
+    setExcludedNodeIds(new Set());
+    setExcludedEdgeIds(new Set());
+    setModelRestartEpoch((n) => n + 1);
+  }, []);
+
   const setModelGraph = useCallback(
     (payload: {
       modelId: string;
@@ -454,8 +495,9 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       setNavmeshRoute(null);
       setEvacuationLoadMarkers(null);
       setViewerFocusRequest(null);
-      setExcludedNodeIds(new Set());
-      setExcludedEdgeIds(new Set());
+      const saved = loadExclusions(payload.modelId);
+      setExcludedNodeIds(saved.nodes);
+      setExcludedEdgeIds(saved.edges);
       setBlockedPortalIdsState(new Set());
       setBlockedSpaceIdsState(new Set());
       const firstStorey =
@@ -484,6 +526,13 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
     setViewerCoordInverse(null);
   }, [setViewerCameraPose, setViewerModelBounds, setViewerCoordInverse]);
 
+  // Removals are part of the model edit. Write them whenever they change,
+  // including the set restored when the model opens.
+  useEffect(() => {
+    if (!backendModelId) return;
+    saveExclusions(backendModelId, excludedNodeIds, excludedEdgeIds);
+  }, [backendModelId, excludedNodeIds, excludedEdgeIds]);
+
   const setConnectivityGraphOnly = useCallback((graph: ConnectivityGraph) => {
     setConnectivityGraph(graph);
     setConnectivityRoute(null);
@@ -500,6 +549,14 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       setConnectivityRoute,
       navmeshRoute,
       setNavmeshRoute,
+      geometryBusy,
+      setGeometryBusy,
+      recalcMode,
+      setRecalcMode,
+      recalcNonce,
+      requestRecalculation,
+      recalcPending,
+      setRecalcPending,
       evacuationLoadMarkers,
       setEvacuationLoadMarkers,
       viewerFocusRequest,
@@ -512,6 +569,8 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       toggleExcludedEdge,
       clearExcludedEdges,
       replaceExcluded,
+      modelRestartEpoch,
+      restartModelEdits,
       blockedPortalIds,
       setBlockedPortalIds,
       blockedSpaceIds,
@@ -528,6 +587,13 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       footprintsDocument,
       connectivityRoute,
       navmeshRoute,
+      geometryBusy,
+      recalcMode,
+      setRecalcMode,
+      recalcNonce,
+      requestRecalculation,
+      recalcPending,
+      setRecalcPending,
       evacuationLoadMarkers,
       viewerFocusRequest,
       setConnectivityGraphOnly,
@@ -538,6 +604,8 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
       toggleExcludedEdge,
       clearExcludedEdges,
       replaceExcluded,
+      modelRestartEpoch,
+      restartModelEdits,
       blockedPortalIds,
       setBlockedPortalIds,
       blockedSpaceIds,

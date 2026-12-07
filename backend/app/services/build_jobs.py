@@ -113,6 +113,9 @@ def _rebuild_derived(settings: Settings, model_id: str) -> None:
     storage.save_graph(settings, ifc_graph, "ifc")
     geometry = graph_geometry.build_geometry_graph(ifc_graph, footprints)
     storage.save_graph(settings, geometry, "geometry")
+    storage.write_geometry_heal_stamp(
+        settings, model_id, graph_geometry.GEOMETRY_HEAL_REVISION, []
+    )
 
 
 def start_footprints_build(model_id: str, settings: Settings | None = None) -> JobState:
@@ -173,6 +176,9 @@ def start_graph_build(
                     storage.save_footprints(settings, footprints)
                 graph = graph_geometry.build_geometry_graph(ifc_graph, footprints)
                 storage.save_graph(settings, graph, "geometry")
+                storage.write_geometry_heal_stamp(
+                    settings, model_id, graph_geometry.GEOMETRY_HEAL_REVISION, []
+                )
             else:
                 try:
                     ifc_graph = storage.read_graph(settings, model_id, "ifc")

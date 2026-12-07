@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 
+from app.schemas.footprints import Point2D, Point3D, StairFootprint
 from app.services.footprints import (
     _centre_on_local_tread_width,
     _centre_on_polygon_width,
     _pull_walk_inward,
     _smooth_flight_centreline,
     _trim_completed_u_turn,
+    graft_flight_assembly_walks,
     stitch_walk_pieces,
     walk_path_from_tread_slices,
 )
@@ -397,3 +399,106 @@ def test_stitch_half_turn_walking_lines_flight_landing_flight():
     assert on_landing and all(math.isclose(p[2], 1.8) for p in on_landing)
     plan = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
     assert math.isclose(plan, 3.0 + 2.0 + 3.0, rel_tol=1e-6)
+
+
+def _stair_at(gid: str, xy: tuple[float, float], path: list[Point3D], storey: str = "S") -> StairFootprint:
+    x, y = xy
+    return StairFootprint(
+        global_id=gid,
+        name="KERB",
+        storey_global_id=storey,
+        polygon=[
+            Point2D(x=x - 0.2, y=y - 0.2),
+            Point2D(x=x + 0.2, y=y - 0.2),
+            Point2D(x=x + 0.2, y=y + 0.2),
+            Point2D(x=x - 0.2, y=y + 0.2),
+        ],
+        incomplete=False,
+        method="ifc_mesh_xy_hull",
+        walk_path=path,
+        walk_path_method="mesh_tread_slices" if path else "unavailable",
+    )
+
+
+def test_graft_gives_a_kerb_the_flight_beside_it():
+    """LOWZONE: the IfcStair is a short kerb; the treads live on a proxy next to it."""
+    kerb = _stair_at("k", (1.0, 1.0), [Point3D(x=1.0, y=1.0, z=23.5), Point3D(x=1.4, y=1.0, z=24.2)])
+    flight = [
+        Point3D(x=0.0, y=0.0, z=23.4),
+        Point3D(x=4.0, y=0.0, z=24.7),
+        Point3D(x=4.0, y=3.0, z=24.7),
+        Point3D(x=0.0, y=3.0, z=26.2),
+    ]
+    out = graft_flight_assembly_walks(
+        [kerb],
+        [("S", (2.0, 1.5), 23.4, 26.2, flight, "mesh_treads")],
+        {"k": 23.5},
+    )
+    assert out[0].walk_path_method == "mesh_treads"
+    assert [p.z for p in out[0].walk_path] == [23.4, 24.7, 24.7, 26.2]
+    # The plan outline stays the kerb. Routing does not move.
+    assert out[0].polygon == kerb.polygon
+
+
+def test_graft_keeps_a_walk_that_already_follows_the_flight():
+    long = [Point3D(x=float(i), y=0.0, z=i * 0.2) for i in range(20)]
+    stair = _stair_at("s", (10.0, 0.0), long)
+    flight = [Point3D(x=0.0, y=0.0, z=0.0), Point3D(x=8.0, y=3.0, z=3.0)]
+    out = graft_flight_assembly_walks(
+        [stair],
+        [("S", (4.0, 1.0), 0.0, 3.0, flight, "mesh_treads")],
+        {"s": 0.0},
+    )
+    assert out[0].walk_path_method == "mesh_tread_slices"
+    assert out[0].walk_path[0].x == 0.0
+    assert out[0].walk_path[-1].x == 19.0
+
+
+def test_graft_does_not_reach_the_other_stair_tower():
+    kerb = _stair_at("k", (40.0, 40.0), [])
+    flight = [
+        Point3D(x=0.0, y=0.0, z=1.0),
+        Point3D(x=6.0, y=0.0, z=3.0),
+        Point3D(x=6.0, y=4.0, z=4.0),
+    ]
+    out = graft_flight_assembly_walks(
+        [kerb],
+        [("S", (3.0, 2.0), 1.0, 4.0, flight, "mesh_treads")],
+        {"k": 1.0},
+    )
+    assert out[0].walk_path == []
+
+
+def test_graft_picks_the_flight_that_leaves_this_floor():
+    """A refuge storey holds two assemblies. Each landing takes the one at its level."""
+    lower = [Point3D(x=0.0, y=0.0, z=60.4), Point3D(x=5.0, y=0.0, z=62.8)]
+    upper = [Point3D(x=0.0, y=0.0, z=62.8), Point3D(x=5.0, y=0.0, z=65.4)]
+    assemblies = [
+        ("R", (2.0, 1.0), 60.4, 62.8, lower, "mesh_treads"),
+        ("R", (2.0, 1.0), 62.8, 65.4, upper, "mesh_treads"),
+    ]
+    out = graft_flight_assembly_walks(
+        [
+            _stair_at("lo", (2.0, 2.0), [], storey="R"),
+            _stair_at("hi", (2.0, 2.0), [], storey="R"),
+        ],
+        assemblies,
+        {"lo": 60.4, "hi": 62.8},
+    )
+    assert out[0].walk_path[0].z == 60.4
+    assert out[1].walk_path[0].z == 62.8
+
+
+def test_graft_includes_the_kerb_at_the_top_of_the_flight():
+    """The arrival kerb sits at the flight's top, and it still belongs to that flight."""
+    flight = [
+        Point3D(x=0.0, y=0.0, z=23.45),
+        Point3D(x=4.0, y=0.0, z=24.9),
+        Point3D(x=4.0, y=3.0, z=26.4),
+    ]
+    out = graft_flight_assembly_walks(
+        [_stair_at("k", (4.0, 3.0), [])],
+        [("S", (2.0, 1.5), 23.45, 26.4, flight, "mesh_treads")],
+        {"k": 26.37},
+    )
+    assert [p.z for p in out[0].walk_path] == [23.45, 24.9, 26.4]

@@ -23,6 +23,9 @@ Method (spaces / furniture):
 Stairs stay on convex hull / bbox for plan overlay (v1), and also carry a
 bottom→top `walk_path` (WalkingLine when authored, else tread-slice mesh
 centreline) so the 3D route tube can follow half-turns and spirals visually.
+When the flights are aggregated under a proxy instead of the IfcStair
+(landing and kerb only), that proxy's centreline is copied onto the nearby
+IfcStair so the tube still follows the treads.
 Door portals use mesh plan hull (thin rectangle + facing normal) when possible,
 else ObjectPlacement axes / OverallWidth×OverallDepth, else a point only.
 """
@@ -2278,6 +2281,148 @@ def _hull_or_bbox_footprint(
     )
 
 
+# A landing/kerb IfcStair sits a few metres from the flight centreline.
+# The two stair towers in LOWZONE are ~30 m apart, so 8 m cannot cross them.
+_ASSEMBLY_MATCH_M = 8.0
+# Own walk already follows the flight when it is within this of the assembly.
+_ASSEMBLY_MIN_EXTRA_PLAN_M = 1.5
+
+
+def _flight_assemblies(ifc, aggregated_parts: dict) -> list[tuple[object, list]]:
+    """Flights whose parent is not the IfcStair the route links to.
+
+    Some exports put every tread under an IfcBuildingElementProxy named
+    STAIRCASE, and the IfcStair elements are only the landing and the kerb.
+    Those flights never reach ``_stair_walk_path``, so the tube follows the
+    kerb. Kerbs are left out of the walk: they are the short ramp, not the
+    flight. Flights already aggregated under an IfcStair are left there.
+    """
+    owned: set[int] = set()
+    for parent, kids in aggregated_parts.items():
+        if not parent.is_a("IfcStair"):
+            continue
+        for kid in kids:
+            owned.add(kid.id())
+
+    by_parent: dict = {}
+    for parent, kids in aggregated_parts.items():
+        if parent.is_a("IfcStair"):
+            continue
+        bucket = by_parent.setdefault(parent, [])
+        seen = {el.id() for el in bucket}
+        for kid in kids:
+            if not kid.is_a("IfcStairFlight") or kid.id() in owned or kid.id() in seen:
+                continue
+            if (getattr(kid, "Name", None) or "").strip().upper() == "KERB":
+                continue
+            bucket.append(kid)
+            seen.add(kid.id())
+    return [(parent, flights) for parent, flights in by_parent.items() if len(flights) >= 2]
+
+
+def _plan_length(path: list[Point3D]) -> float:
+    total = 0.0
+    for a, b in zip(path, path[1:]):
+        total += math.hypot(b.x - a.x, b.y - a.y)
+    return total
+
+
+def _polygon_centroid(polygon: list[Point2D]) -> tuple[float, float] | None:
+    if len(polygon) < 3:
+        return None
+    return (
+        sum(p.x for p in polygon) / len(polygon),
+        sum(p.y for p in polygon) / len(polygon),
+    )
+
+
+def _walk_path_from_flights(
+    index: dict[str, _MeshData], flights: list
+) -> tuple[list[Point3D], str]:
+    """Bottom→top centreline of flight meshes that are not children of an IfcStair."""
+    parts: list[_MeshData] = []
+    for el in flights:
+        if el.is_a("IfcRailing") or el.is_a("IfcMember"):
+            continue
+        verts, faces = _mesh_verts_faces(index, el)
+        if verts and faces:
+            parts.append((verts, faces))
+    if not parts:
+        return [], "unavailable"
+    try:
+        derived = derive_walkline(parts, StairHints(), None)
+    except Exception:  # noqa: BLE001
+        logger.debug("flight-assembly walkline failed", exc_info=True)
+        derived = None
+    if derived is not None and len(derived.points) >= 2:
+        return (
+            [Point3D(x=x, y=y, z=z) for x, y, z in derived.points],
+            _WALKLINE_METHOD[derived.method],
+        )
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int]] = []
+    for part_verts, part_faces in parts:
+        base = len(verts)
+        verts.extend(part_verts)
+        faces.extend((a + base, b + base, c + base) for a, b, c in part_faces)
+    raw = walk_path_from_tread_slices(verts, faces)
+    if len(raw) >= 2:
+        return [Point3D(x=x, y=y, z=z) for x, y, z in raw], "mesh_tread_slices"
+    return [], "unavailable"
+
+
+def graft_flight_assembly_walks(
+    stairs: list[StairFootprint],
+    assemblies: list[tuple],
+    floor_z: dict[str, float] | None = None,
+) -> list[StairFootprint]:
+    """Copy a flight-assembly centreline onto a landing/kerb that has none.
+
+    ``assemblies`` entries are ``(storey_gid, xy, z0, z1, path, method)``.
+    ``floor_z`` is the top of that IfcStair (metres). A refuge floor can hold
+    two assemblies; the one that still climbs from this top wins, and a kerb
+    sitting at the arrival is still on the flight. The outline stays the
+    IfcStair's: routing is unchanged, only the tube centreline moves.
+    """
+    floors = floor_z or {}
+    out: list[StairFootprint] = []
+    for stair in stairs:
+        centre = _polygon_centroid(stair.polygon)
+        own = _plan_length(stair.walk_path)
+        z = floors.get(stair.global_id)
+        if z is None and stair.walk_path:
+            z = max(p.z for p in stair.walk_path)
+        chosen = None
+        chosen_key: tuple[float, float, float] | None = None
+        if centre is not None:
+            for storey, xy, z0, z1, path, method in assemblies:
+                if storey != stair.storey_global_id or len(path) < 2:
+                    continue
+                if _plan_length(path) < own + _ASSEMBLY_MIN_EXTRA_PLAN_M:
+                    continue
+                dist = math.hypot(centre[0] - xy[0], centre[1] - xy[1])
+                if dist > _ASSEMBLY_MATCH_M:
+                    continue
+                if z is not None and (z < z0 - 0.4 or z > z1 + 0.4):
+                    continue
+                # A flight that is already finished at this height loses to
+                # one that still climbs. One flight on the storey still matches.
+                climb = (z1 - z) if z is not None else z1 - z0
+                start_gap = 0.0 if z is None else abs(z0 - z)
+                key = (0.0 if climb >= 0.3 else 1.0, start_gap, dist)
+                if chosen_key is None or key < chosen_key:
+                    chosen_key = key
+                    chosen = (path, method)
+        if chosen is None:
+            out.append(stair)
+            continue
+        path, method = chosen
+        out.append(
+            stair.model_copy(update={"walk_path": list(path), "walk_path_method": method})
+        )
+    return out
+
+
 def _stair_footprint(index: dict[str, _MeshData], ifc, stair, aggregated_parts: dict) -> StairFootprint:
     """Hull/bbox for plan overlay, plus a 3D walk centreline for the route tube."""
     base = _hull_or_bbox_footprint(
@@ -2692,6 +2837,10 @@ def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
     aggregated_parts = _index_aggregated_parts(ifc)
     stair_elements = [s for s in ifc.by_type("IfcStair") if _gid(s)]
     stair_part_elements = [part for stair in stair_elements for part in aggregated_parts.get(stair, ())]
+    # Flights exported under a proxy (not under IfcStair) still need a mesh
+    # so the landing/kerb can borrow their centreline.
+    flight_assemblies = _flight_assemblies(ifc, aggregated_parts)
+    flight_elements = [el for _parent, flights in flight_assemblies for el in flights]
 
     seen_wall: set[str] = set()
     wall_elements = []
@@ -2733,6 +2882,7 @@ def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
             *opening_elements,
             *stair_elements,
             *stair_part_elements,
+            *flight_elements,
             *wall_elements,
             *furniture_elements,
             *railing_elements,
@@ -2750,6 +2900,39 @@ def build_footprints(model_id: str, ifc_file_path: str) -> FootprintsDocument:
     ]
 
     stairs = [_stair_footprint(mesh_index, ifc, stair, aggregated_parts) for stair in stair_elements]
+    assembly_walks: list[tuple] = []
+    for parent, flights in flight_assemblies:
+        path, method = _walk_path_from_flights(mesh_index, flights)
+        if len(path) < 2:
+            continue
+        assembly_walks.append(
+            (
+                _storey_gid(ifc, parent),
+                (sum(p.x for p in path) / len(path), sum(p.y for p in path) / len(path)),
+                min(p.z for p in path),
+                max(p.z for p in path),
+                path,
+                method,
+            )
+        )
+    floor_z: dict[str, float] = {}
+    for stair_el in stair_elements:
+        gid = _gid(stair_el)
+        if not gid:
+            continue
+        verts, _faces = _mesh_verts_faces(mesh_index, stair_el)
+        if verts:
+            # Top of the landing or kerb. A kerb mesh can dip a metre below
+            # the flight, and the flight we want is the one that leaves this floor.
+            floor_z[gid] = max(v[2] for v in verts)
+            continue
+        placed = _placement_z(stair_el)
+        if placed is None:
+            continue
+        placed_m = length_to_metres(ifc, placed)
+        if placed_m is not None:
+            floor_z[gid] = float(placed_m)
+    stairs = graft_flight_assembly_walks(stairs, assembly_walks, floor_z)
     walls = [_wall_footprint(mesh_index, ifc, wall) for wall in wall_elements]
 
     furniture: list[FurnitureFootprint] = []

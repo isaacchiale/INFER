@@ -178,6 +178,39 @@ export function threeToIfcPlanResolved(
 }
 
 /**
+ * Whether undoing the coordination matrix turns mesh height into a real
+ * storey elevation.
+ *
+ * The mesh floor and roof sit outside the storey bands (a pit below the
+ * first floor, structure above the last). Probing only those two heights
+ * says the matrix is useless, and the plan then reads raw Three Y. On a
+ * tall model whose origin shift includes Z, that raw Y is about one
+ * storey below the floor the camera is standing on.
+ */
+export function coordinationElevationMatchesStoreys(
+  coordInverse: Mat4Elements | null,
+  modelBounds: ThreeAabb | null,
+  storeys: Array<{ global_id: string; elevation: number | null }>,
+  frame?: CoordAxisFrame,
+): boolean {
+  if (!coordInverse || coordInverse.length < 16 || !modelBounds) return false;
+  const span = modelBounds.maxY - modelBounds.minY;
+  if (!(span > 0)) return false;
+  const cx = 0.5 * (modelBounds.minX + modelBounds.maxX);
+  const cz = 0.5 * (modelBounds.minZ + modelBounds.maxZ);
+  for (const t of [0.25, 0.5, 0.75]) {
+    const elev = threeToIfcPlanResolved(
+      { x: cx, y: modelBounds.minY + span * t, z: cz },
+      coordInverse,
+      null,
+      frame,
+    ).elevation;
+    if (storeyIdForElevation(storeys, elev) != null) return true;
+  }
+  return false;
+}
+
+/**
  * Plan heading (radians, Y-up): 0 = +X, increases toward +Y.
  * Maps a Three look direction with the same plan transform as the camera dot.
  */

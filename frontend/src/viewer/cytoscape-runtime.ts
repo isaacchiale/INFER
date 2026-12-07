@@ -8,11 +8,20 @@
  */
 
 import type { Core, ElementDefinition, StylesheetJson } from "cytoscape";
-import type { GraphLayout, GraphThemePalette } from "@/lib/graph-layout";
-import { graphPalette } from "@/lib/graph-layout";
+import {
+  graphPalette,
+  levelHopStoreyId,
+  type GraphLayout,
+  type GraphThemePalette,
+} from "@/lib/graph-layout";
 
 export type CytoscapeRuntime = {
-  setLayout: (layout: GraphLayout, opts?: { fit?: boolean }) => void;
+  setLayout: (
+    layout: GraphLayout,
+    opts?: { fit?: boolean; onFitted?: () => void },
+  ) => void;
+  /** True after a fit while the pane was actually visible. */
+  hasFittedOnScreen: () => boolean;
   setPath: (
     pathNodeIds: string[],
     pathEdgeIds?: string[],
@@ -24,6 +33,11 @@ export type CytoscapeRuntime = {
   setTheme: (theme: "light" | "dark") => void;
   /** Soft-remove / restore without rebuilding the graph. */
   setExcluded: (nodeIds: ReadonlySet<string>, edgeIds: ReadonlySet<string>) => void;
+  /** Centres in layout space. A short slide is for the gutter; a batch is for the new circle. */
+  moveNodes: (moves: Array<{ id: string; x: number; y: number }>, animate: boolean) => void;
+  readCenter: (id: string) => { x: number; y: number } | null;
+  /** Fit only while the user has not panned or zoomed. */
+  revealIfAutomatic: () => void;
   /** Soft-remove / restore edges without rebuilding node positions. */
   setExcludedEdges: (edgeIds: ReadonlySet<string>) => void;
   resize: () => void;
@@ -38,6 +52,8 @@ export type CytoscapeRuntime = {
   onEdgeCxtTap: (handler: (edgeId: string) => void) => void;
   /** Empty canvas click — unfocus, keep selection (same as 2D viewer). */
   onBackgroundTap: (handler: () => void) => void;
+  /** Click a level chip (`levelhop/…`) to switch the plan's level. */
+  onLevelHop: (handler: (storeyId: string) => void) => void;
 };
 
 function stylesheet(p: GraphThemePalette): StylesheetJson {
@@ -89,7 +105,7 @@ function stylesheet(p: GraphThemePalette): StylesheetJson {
       },
     },
     {
-      selector: 'node[kind = "stair"], node[kind = "lift"]',
+      selector: 'node[kind = "stair"], node[kind = "lift"], node[kind = "hop"]',
       style: {
         shape: "round-rectangle",
         "background-color": p.portalFill,
@@ -99,6 +115,18 @@ function stylesheet(p: GraphThemePalette): StylesheetJson {
         width: 80,
         height: 44,
         "font-size": 10,
+      },
+    },
+    {
+      // Old nested rule, under the current half-coverage cutoff — orange
+      // circle. The red nestedParent rule below replaces this when both match.
+      selector: "node[legacyNested = 1]",
+      style: {
+        "underlay-color": "#f97316",
+        "underlay-padding": 10,
+        "underlay-opacity": 0.55,
+        "underlay-shape": "ellipse",
+        "z-index": 44,
       },
     },
     {
@@ -125,6 +153,51 @@ function stylesheet(p: GraphThemePalette): StylesheetJson {
         "underlay-opacity": 1,
         "underlay-shape": "ellipse",
         "z-index": 50,
+      },
+    },
+    {
+      // Rooms joined by the focused portal. Colour follows that link
+      // (IFC door, door heal, space heal, stair). Selected rooms stay sky,
+      // and the portal edge itself stays the blue selection overlay.
+      selector: "node[attached = 1]",
+      style: {
+        "background-color": p.edge,
+        color: p.spaceLabel,
+        "border-color": p.edge,
+        "border-width": 2,
+        "z-index": 54,
+      },
+    },
+    {
+      selector: "node[attached = 1][attachedHeal = 'ifc'][selected != 1]",
+      style: {
+        "background-color": p.ifcDoor,
+        color: "#1C1400",
+        "border-color": p.ifcDoor,
+      },
+    },
+    {
+      selector: "node[attached = 1][attachedHeal = 'door'][selected != 1]",
+      style: {
+        "background-color": p.doorHeal,
+        color: "#1C1400",
+        "border-color": p.doorHeal,
+      },
+    },
+    {
+      selector: "node[attached = 1][attachedHeal = 'space'][selected != 1]",
+      style: {
+        "background-color": p.spaceHeal,
+        color: "#052E16",
+        "border-color": p.spaceHeal,
+      },
+    },
+    {
+      selector: "node[attached = 1][attachedHeal = 'stair'][selected != 1]",
+      style: {
+        "background-color": p.stairHeal,
+        color: "#F5F3FF",
+        "border-color": p.stairHeal,
       },
     },
     {
@@ -249,6 +322,12 @@ function stylesheet(p: GraphThemePalette): StylesheetJson {
       },
     },
     {
+      // A removed room sits in the side grid. Its links would stretch across
+      // the circle, so they drop out until the room comes back.
+      selector: "edge[parked = 1]",
+      style: { display: "none" },
+    },
+    {
       // Route hop: heal-colour underlay + marching dashes in the hop-ring
       // colour (white on dark paper, route blue on light).
       selector: "edge[onPath = 1]",
@@ -343,7 +422,9 @@ export function layoutToCyElements(layout: GraphLayout): ElementDefinition[] {
         onPath: 0,
         selected: 0,
         focused: 0,
+        attached: 0,
         nestedParent: node.nestedParent ? 1 : 0,
+        legacyNested: node.legacyNested ? 1 : 0,
         excluded: node.excluded ? 1 : 0,
       },
       position: { x: node.x + node.w / 2, y: node.y + node.h / 2 },
@@ -372,6 +453,7 @@ export function layoutToCyElements(layout: GraphLayout): ElementDefinition[] {
         selected: 0,
         focused: 0,
         onPath: 0,
+        parked: 0,
         /** +1 path flows source→target; −1 target→source; 0 not on path. */
         pathDir: 0,
       },
@@ -383,8 +465,21 @@ export function layoutToCyElements(layout: GraphLayout): ElementDefinition[] {
   return elements;
 }
 
+/**
+ * Parked panes sit at a real 640×480, off to the left. A size check alone
+ * treats that hidden box as ready, and the graph is then drawn where nobody
+ * can see it.
+ */
+function isOnScreen(el: HTMLElement): boolean {
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 8 || rect.height <= 8) return false;
+  if (rect.right < 8 || rect.bottom < 8) return false;
+  if (rect.left > window.innerWidth - 8 || rect.top > window.innerHeight - 8) return false;
+  return true;
+}
+
 function waitForSize(el: HTMLElement, timeoutMs = 4000): Promise<void> {
-  const ready = () => el.clientWidth > 80 && el.clientHeight > 120;
+  const ready = () => isOnScreen(el);
   if (ready()) return Promise.resolve();
   return new Promise((resolve) => {
     const started = Date.now();
@@ -415,13 +510,21 @@ function waitForSize(el: HTMLElement, timeoutMs = 4000): Promise<void> {
 export async function createCytoscapeRuntime(
   container: HTMLElement,
   theme: "light" | "dark" = "dark",
+  opts?: { cancelled?: () => boolean },
 ): Promise<CytoscapeRuntime> {
+  const bootToken = {};
+  const bootHost = container as HTMLElement & { __cyBoot?: object };
+  bootHost.__cyBoot = bootToken;
+  const cancelled = () => opts?.cancelled?.() === true || bootHost.__cyBoot !== bootToken;
+
   await waitForSize(container);
+  if (cancelled()) throw new Error("cancelled");
 
   container.style.width = "100%";
   container.style.height = "100%";
 
   const mod = await import("cytoscape");
+  if (cancelled()) throw new Error("cancelled");
   const cytoscape = mod.default;
   const palette = graphPalette(theme);
   container.style.background = palette.bg;
@@ -441,17 +544,34 @@ export async function createCytoscapeRuntime(
     userZoomingEnabled: false,
     pixelRatio: "auto",
   });
+  // A newer open replaced this container while cytoscape() was running.
+  // That call already destroyed the newer canvas. Drop this one too so the
+  // newer open can start clean, instead of leaving the pane blank.
+  if (cancelled()) {
+    try {
+      cy.destroy();
+    } catch {
+      /* ignore */
+    }
+    throw new Error("cancelled");
+  }
 
   let lastLayout: GraphLayout | null = null;
   let lastWh = { w: 0, h: 0 };
   let userAdjustedView = false;
   let suppressViewFlag = false;
   let fitGeneration = 0;
-  /** True after we've fitted with a non-zero container at least once for the current graph. */
+  /** True after a fit while the pane was actually on screen. */
   let hasFittedWithSize = false;
+  let onFitted: (() => void) | null = null;
+  /** Set in destroy(). A fit frame can still be queued after the pane closes. */
+  let destroyed = false;
+  let fitFailureLogged = false;
 
   cy.on("pan zoom", () => {
-    if (!suppressViewFlag) userAdjustedView = true;
+    // A fit while the pane is still hidden also fires pan. That must not
+    // count as the user moving the camera, or the first real view never fits.
+    if (!suppressViewFlag && hasFittedWithSize) userAdjustedView = true;
   });
 
   // Same step as FloorplanViewer — Cytoscape's pow(10, delta/250) was extreme
@@ -485,15 +605,60 @@ export async function createCytoscapeRuntime(
   };
   container.addEventListener("wheel", onWheel, { passive: false, capture: true });
 
+  /**
+   * cy.fit() on a box that is still tiny clamps zoom to the minimum. The rooms
+   * become a speck, or land outside the pane, and the canvas looks empty.
+   * That result must not count as a finished fit.
+   */
+  const nodesAreReadable = (): boolean => {
+    try {
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w < 120 || h < 120) return false;
+      const zoom = cy.zoom();
+      if (!Number.isFinite(zoom) || zoom <= cy.minZoom() * 1.01) return false;
+      let readable = 0;
+      let real = 0;
+      cy.nodes().forEach((n) => {
+        if (n.data("kind") === "label") return;
+        real += 1;
+        const b = n.renderedBoundingBox({ includeOverlays: false, includeLabels: false });
+        if (b.w < 8 || b.h < 8) return;
+        if (b.x2 < 4 || b.y2 < 4 || b.x1 > w - 4 || b.y1 > h - 4) return;
+        readable += 1;
+      });
+      if (real === 0) return cy.elements().length > 0;
+      return readable >= Math.min(3, real);
+    } catch {
+      return false;
+    }
+  };
+
   const fitViewport = (): boolean => {
-    if (!cy.elements().length) return false;
-    if (container.clientWidth < 8 || container.clientHeight < 8) return false;
+    if (destroyed || !cy.elements().length) return false;
+    if (!isOnScreen(container)) return false;
+    const w = container.clientWidth;
+    const h = container.clientHeight;
+    if (w < 120 || h < 120) return false;
     suppressViewFlag = true;
     try {
       cy.resize();
-      cy.fit(cy.elements(), 48);
+      const pad = Math.min(48, Math.floor(Math.min(w, h) / 8));
+      cy.fit(cy.elements(), pad);
+      if (!nodesAreReadable()) return false;
       hasFittedWithSize = true;
+      const fitted = onFitted;
+      onFitted = null;
+      fitted?.();
       return true;
+    } catch (err) {
+      // The pane is often closed, or the canvas is not ready, while the fit
+      // loop is still running. An uncaught throw here takes down the page.
+      if (!fitFailureLogged && !destroyed) {
+        fitFailureLogged = true;
+        console.error(err);
+      }
+      return false;
     } finally {
       requestAnimationFrame(() => {
         suppressViewFlag = false;
@@ -512,7 +677,23 @@ export async function createCytoscapeRuntime(
     try {
       cy.batch(() => {
         cy.elements().remove();
-        if (elements.length) cy.add(elements);
+        if (!elements.length) return;
+        try {
+          cy.add(elements);
+        } catch (err) {
+          // One bad edge used to wipe the draw that had just cleared the canvas.
+          console.error(err);
+          const nodes = elements.filter((el) => el.group === "nodes");
+          const edges = elements.filter((el) => el.group !== "nodes");
+          if (nodes.length) cy.add(nodes);
+          for (const edge of edges) {
+            try {
+              cy.add(edge);
+            } catch {
+              /* skip the edge that cytoscape rejected */
+            }
+          }
+        }
       });
       cy.resize();
     } finally {
@@ -535,12 +716,14 @@ export async function createCytoscapeRuntime(
       }
       const sizeChanged = Math.abs(w - lastWh.w) > 4 || Math.abs(h - lastWh.h) > 4;
       lastWh = { w, h };
-      if (!sizeChanged) return;
-      // Graph Viewer mounts parked off-screen at a fixed KEEP_ALIVE size, so the
-      // first fit often frames 640×480 — not the real pane. Whenever the
-      // container size changes and the user hasn't zoomed/panned yet, re-fit
-      // so opening the pane zooms to fit by default.
-      if (!userAdjustedView) {
+      // A fit that ran while the pane was hidden, or that left the rooms
+      // outside the box, must run again. Size staying the same is not a reason
+      // to keep that camera.
+      if (!hasFittedWithSize || !nodesAreReadable()) {
+        if (!userAdjustedView || !hasFittedWithSize) fitViewport();
+        return;
+      }
+      if (sizeChanged && !userAdjustedView) {
         fitViewport();
       }
     } catch {
@@ -551,6 +734,12 @@ export async function createCytoscapeRuntime(
   const ro = new ResizeObserver(() => resize());
   ro.observe(container);
   window.addEventListener("resize", resize);
+  // Docking the pane moves it onto the screen without always changing its
+  // pixel size. ResizeObserver misses that, so the hidden fit would stick.
+  const io = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) resize();
+  });
+  io.observe(container);
 
   /** Marching dash offset for on-path edges (floorplan-style flow cue). */
   const PATH_DASH_PERIOD = 18;
@@ -560,6 +749,14 @@ export async function createCytoscapeRuntime(
   let paintedSelected = new Set<string>();
   let paintedSelectedEdges = new Set<string>();
   let paintedFocused: string | null = null;
+  /** Space nodes lit because the focused portal joins them. */
+  let paintedAttached = new Set<string>();
+  /** Node ids last painted removed, so a toggle touches that node and its links. */
+  let paintedExcludedNodes = new Set<string>();
+  /** Edge ids last removed on their own (not because an endpoint was removed). */
+  let paintedExcludedEdges = new Set<string>();
+  let latestExcludedNodes = new Set<string>();
+  let latestExcludedEdges = new Set<string>();
   let pathAnimRaf = 0;
   const prefersReducedMotion =
     typeof window !== "undefined" &&
@@ -580,6 +777,10 @@ export async function createCytoscapeRuntime(
   const startPathAnim = () => {
     if (prefersReducedMotion || pathAnimRaf) return;
     const tick = () => {
+      if (destroyed) {
+        pathAnimRaf = 0;
+        return;
+      }
       const onPath = cy.edges("[onPath = 1]");
       if (onPath.length === 0) {
         pathAnimRaf = 0;
@@ -619,6 +820,10 @@ export async function createCytoscapeRuntime(
     if (focusGlowRaf) return;
     const t0 = performance.now();
     const tick = (now: number) => {
+      if (destroyed) {
+        focusGlowRaf = 0;
+        return;
+      }
       const focused = cy.elements("[focused = 1]");
       if (focused.length === 0) {
         focusGlowRaf = 0;
@@ -643,6 +848,7 @@ export async function createCytoscapeRuntime(
   let cxtHandler: ((nodeId: string) => void) | null = null;
   let edgeCxtHandler: ((edgeId: string) => void) | null = null;
   let backgroundTapHandler: (() => void) | null = null;
+  let levelHopHandler: ((storeyId: string) => void) | null = null;
 
   const distToSeg = (
     px: number,
@@ -712,6 +918,11 @@ export async function createCytoscapeRuntime(
     const hit = pickGraphElement(e.clientX, e.clientY);
     if (hit?.kind === "node") {
       const id = hit.id;
+      const hopStorey = levelHopStoreyId(id);
+      if (hopStorey) {
+        levelHopHandler?.(hopStorey);
+        return;
+      }
       if (
         id.startsWith("space:") ||
         id.startsWith("stair:") ||
@@ -758,10 +969,70 @@ export async function createCytoscapeRuntime(
     e.preventDefault();
   });
 
+  const paintExcluded = (
+    nodeIds: ReadonlySet<string>,
+    edgeIds: ReadonlySet<string>,
+    force = false,
+  ) => {
+    latestExcludedNodes = new Set(nodeIds);
+    latestExcludedEdges = new Set(edgeIds);
+    if (force) {
+      paintedExcludedNodes = new Set();
+      paintedExcludedEdges = new Set();
+    }
+    const nodesOff: string[] = [];
+    const nodesOn: string[] = [];
+    for (const id of paintedExcludedNodes) {
+      if (!nodeIds.has(id)) nodesOff.push(id);
+    }
+    for (const id of nodeIds) {
+      if (!paintedExcludedNodes.has(id)) nodesOn.push(id);
+    }
+    const edgesOff: string[] = [];
+    const edgesOn: string[] = [];
+    for (const id of paintedExcludedEdges) {
+      if (!edgeIds.has(id)) edgesOff.push(id);
+    }
+    for (const id of edgeIds) {
+      if (!paintedExcludedEdges.has(id)) edgesOn.push(id);
+    }
+    paintedExcludedNodes = new Set(nodeIds);
+    paintedExcludedEdges = new Set(edgeIds);
+    if (!nodesOff.length && !nodesOn.length && !edgesOff.length && !edgesOn.length) return;
+
+    const refreshEdges = new Set<string>();
+    const paintNode = (id: string, excluded: 0 | 1) => {
+      const el = cy.getElementById(id);
+      if (el.empty() || !el.isNode()) return;
+      if (el.data("kind") === "label") return;
+      el.data("excluded", excluded);
+      el.connectedEdges().forEach((edge) => {
+        refreshEdges.add(edge.id());
+      });
+    };
+    cy.batch(() => {
+      for (const id of nodesOff) paintNode(id, 0);
+      for (const id of nodesOn) paintNode(id, 1);
+      for (const id of edgesOff) refreshEdges.add(id);
+      for (const id of edgesOn) refreshEdges.add(id);
+      for (const id of refreshEdges) {
+        const edge = cy.getElementById(id);
+        if (edge.empty() || !edge.isEdge()) continue;
+        const src = String(edge.data("source"));
+        const tgt = String(edge.data("target"));
+        const endpointRemoved = nodeIds.has(src) || nodeIds.has(tgt);
+        edge.data("excluded", edgeIds.has(id) || endpointRemoved ? 1 : 0);
+        edge.data("parked", endpointRemoved ? 1 : 0);
+      }
+    });
+  };
+
   return {
     setLayout(layout, opts) {
+      try {
       lastLayout = layout;
       const shouldFit = opts?.fit === true;
+      if (opts?.onFitted) onFitted = opts.onFitted;
       fitGeneration += 1;
       const gen = fitGeneration;
 
@@ -771,51 +1042,65 @@ export async function createCytoscapeRuntime(
         return;
       }
 
-      requestAnimationFrame(() => {
-        if (fitGeneration !== gen || lastLayout !== layout) return;
+      // Draw now. A deferred draw was easy to cancel, and the cancel left the
+      // canvas empty while the legend still counted the rooms.
+      const prevZoom = cy.zoom();
+      const prevPan = { ...cy.pan() };
+      const hadElements = cy.elements().length > 0;
+      applyLayoutToCy(layout);
+      try {
+        paintExcluded(latestExcludedNodes, latestExcludedEdges, true);
+      } catch {
+        /* a paint miss must not skip the fit */
+      }
 
-        const prevZoom = cy.zoom();
-        const prevPan = { ...cy.pan() };
-        const hadElements = cy.elements().length > 0;
-        const preserveCamera = hadElements && !shouldFit && userAdjustedView;
-
-        applyLayoutToCy(layout);
-
+      // A draw that has never been framed on screen must not keep the camera
+      // from an earlier hidden fit. That is the blank pane.
+      if (shouldFit || !hasFittedWithSize || !nodesAreReadable()) {
         if (shouldFit) {
           userAdjustedView = false;
           hasFittedWithSize = false;
-          const tryFit = (attempt: number) => {
-            if (fitGeneration !== gen || lastLayout !== layout || userAdjustedView) return;
-            if (fitViewport()) return;
-            if (attempt < 30) requestAnimationFrame(() => tryFit(attempt + 1));
-          };
-          tryFit(0);
-          return;
         }
+        const started = performance.now();
+        const tryFit = () => {
+          if (destroyed || fitGeneration !== gen || lastLayout !== layout) return;
+          if (fitViewport()) return;
+          if (performance.now() - started > 8000) return;
+          requestAnimationFrame(tryFit);
+        };
+        tryFit();
+        return;
+      }
 
-        if (preserveCamera || hadElements) {
-          // Keep the user's (or previous) camera across element rebuilds.
-          suppressViewFlag = true;
-          try {
-            cy.zoom(prevZoom);
-            cy.pan(prevPan);
-          } finally {
-            requestAnimationFrame(() => {
-              suppressViewFlag = false;
-            });
-          }
-          return;
+      if (hadElements) {
+        suppressViewFlag = true;
+        try {
+          cy.zoom(prevZoom);
+          cy.pan(prevPan);
+        } finally {
+          requestAnimationFrame(() => {
+            suppressViewFlag = false;
+          });
         }
-
-        if (!hasFittedWithSize && !userAdjustedView) {
-          const tryFit = (attempt: number) => {
-            if (fitGeneration !== gen || userAdjustedView) return;
-            if (fitViewport()) return;
-            if (attempt < 30) requestAnimationFrame(() => tryFit(attempt + 1));
-          };
-          tryFit(0);
+      }
+      } catch (err) {
+        if (!fitFailureLogged && !destroyed) {
+          fitFailureLogged = true;
+          console.error(err);
         }
-      });
+        // A failure after the canvas was cleared used to be swallowed. The
+        // legend still counted rooms and the pane stayed empty.
+        let drawn = 0;
+        try {
+          drawn = cy.nodes().length;
+        } catch {
+          drawn = 0;
+        }
+        if (drawn === 0 && layout.nodes.length > 0) throw err;
+      }
+    },
+    hasFittedOnScreen() {
+      return hasFittedWithSize;
     },
     setPath(
       pathNodeIds,
@@ -824,6 +1109,34 @@ export async function createCytoscapeRuntime(
       selectedEdgeIds = [],
       focusedId = null,
     ) {
+      const paintAttached = (focus: string | null) => {
+        const next = new Map<string, string>();
+        if (focus) {
+          const el = cy.getElementById(focus);
+          if (!el.empty() && el.isEdge()) {
+            const heal = String(el.data("heal") ?? "");
+            for (const end of [el.source(), el.target()]) {
+              if (end.data("kind") === "space") next.set(end.id(), heal);
+            }
+          }
+        }
+        for (const id of paintedAttached) {
+          if (next.has(id)) continue;
+          const node = cy.getElementById(id);
+          if (node.nonempty()) {
+            node.data("attached", 0);
+            node.data("attachedHeal", "");
+          }
+        }
+        for (const [id, heal] of next) {
+          const node = cy.getElementById(id);
+          if (node.nonempty()) {
+            node.data("attachedHeal", heal);
+            node.data("attached", 1);
+          }
+        }
+        paintedAttached = new Set(next.keys());
+      };
       const hasPath = pathNodeIds.length > 0 || pathEdgeIds.length > 0;
       if (!hasPath && selectionIsLocal) {
         const selected = new Set(selectedNodeIds);
@@ -860,6 +1173,7 @@ export async function createCytoscapeRuntime(
         paintedSelected = selected;
         paintedSelectedEdges = selectedEdges;
         paintedFocused = focus;
+        paintAttached(focus);
         stopPathAnim();
         return;
       }
@@ -912,20 +1226,63 @@ export async function createCytoscapeRuntime(
       paintedSelected = selected;
       paintedSelectedEdges = selectedEdges;
       paintedFocused = focusedId ?? null;
+      paintAttached(focusedId ?? null);
     },
     setExcluded(nodeIds, edgeIds) {
-      cy.batch(() => {
-        cy.nodes().forEach((n) => {
-          if (n.data("kind") === "label") return;
-          n.data("excluded", nodeIds.has(n.id()) ? 1 : 0);
+      paintExcluded(nodeIds, edgeIds);
+    },
+    readCenter(id) {
+      try {
+        const el = cy.getElementById(id);
+        if (el.empty() || !el.isNode()) return null;
+        const p = el.position();
+        if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+        return { x: p.x, y: p.y };
+      } catch {
+        return null;
+      }
+    },
+    moveNodes(moves, animate) {
+      if (destroyed || !moves.length) return;
+      suppressViewFlag = true;
+      try {
+        cy.batch(() => {
+          for (const move of moves) {
+            const el = cy.getElementById(move.id);
+            if (el.empty() || !el.isNode()) continue;
+            if (!Number.isFinite(move.x) || !Number.isFinite(move.y)) continue;
+            if (animate) {
+              el.stop();
+              el.animate({
+                position: { x: move.x, y: move.y },
+                duration: 180,
+                easing: "ease-out",
+              });
+            } else {
+              el.position({ x: move.x, y: move.y });
+            }
+          }
         });
-        cy.edges().forEach((e) => {
-          const src = String(e.data("source"));
-          const tgt = String(e.data("target"));
-          const excluded = edgeIds.has(e.id()) || nodeIds.has(src) || nodeIds.has(tgt);
-          e.data("excluded", excluded ? 1 : 0);
-        });
-      });
+      } catch (err) {
+        console.error(err);
+      } finally {
+        window.setTimeout(() => {
+          suppressViewFlag = false;
+        }, animate ? 200 : 0);
+      }
+    },
+    revealIfAutomatic() {
+      if (destroyed || userAdjustedView) return;
+      fitGeneration += 1;
+      const gen = fitGeneration;
+      const started = performance.now();
+      const tryFit = () => {
+        if (destroyed || fitGeneration !== gen || userAdjustedView) return;
+        if (fitViewport()) return;
+        if (performance.now() - started > 2000) return;
+        requestAnimationFrame(tryFit);
+      };
+      tryFit();
     },
     setExcludedEdges(edgeIds) {
       cy.batch(() => {
@@ -946,13 +1303,25 @@ export async function createCytoscapeRuntime(
       fitViewport();
     },
     destroy() {
-      stopPathAnim();
-      stopFocusGlow();
+      destroyed = true;
+      fitGeneration += 1;
+      try {
+        stopPathAnim();
+        stopFocusGlow();
+      } catch {
+        /* the instance may already have been replaced */
+      }
       container.removeEventListener("wheel", onWheel, true);
       container.removeEventListener("pointerdown", onPointerDown);
       container.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("resize", resize);
       ro.disconnect();
+      io.disconnect();
+      // A second viewer can take this pane before the first one finishes
+      // starting. Destroying the first one then wipes the canvas the second
+      // one just drew, and the pane stays blank.
+      const owner = (container as HTMLElement & { _cyreg?: { cy?: Core } })._cyreg?.cy;
+      if (owner && owner !== cy) return;
       try {
         cy.destroy();
       } catch {
@@ -973,6 +1342,9 @@ export async function createCytoscapeRuntime(
     },
     onBackgroundTap(handler) {
       backgroundTapHandler = handler;
+    },
+    onLevelHop(handler) {
+      levelHopHandler = handler;
     },
   };
 }

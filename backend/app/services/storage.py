@@ -349,6 +349,39 @@ def save_graph(
     return path
 
 
+def geometry_heal_stamp_path(settings: Settings, model_id: str) -> Path:
+    """Which removal list and heal revision wrote graph.geometry.json."""
+    return _derived_root(settings) / model_id / "graph.geometry.stamp.json"
+
+
+def read_geometry_heal_stamp(settings: Settings, model_id: str) -> dict | None:
+    path = geometry_heal_stamp_path(settings, model_id)
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def write_geometry_heal_stamp(
+    settings: Settings,
+    model_id: str,
+    revision: int,
+    excluded_node_ids: list[str],
+) -> None:
+    path = geometry_heal_stamp_path(settings, model_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"revision": revision, "excluded_node_ids": excluded_node_ids},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
 def read_graph(
     settings: Settings, model_id: str, variant: str = "ifc"
 ) -> ConnectivityGraph:

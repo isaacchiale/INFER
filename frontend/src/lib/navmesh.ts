@@ -61,6 +61,40 @@ export type NavmeshPortal = {
   doorGlobalId: string | null;
 };
 
+/**
+ * Drop removed rooms and the portals that touch them out of a mesh that was
+ * already built. A removal must not call {@link buildStoreyNavmesh} again:
+ * that walks every link in the building. Picking and the navmesh drawing
+ * read this filtered copy. The base mesh stays put until the graph changes.
+ */
+export function omitExcludedFromStoreyNavmesh(
+  mesh: StoreyNavmesh | null,
+  excludedNodeIds: ReadonlySet<string>,
+  excludedEdgeIds: ReadonlySet<string>,
+): StoreyNavmesh | null {
+  if (!mesh) return null;
+  if (excludedNodeIds.size === 0 && excludedEdgeIds.size === 0) return mesh;
+  const filteredRegions =
+    excludedNodeIds.size === 0
+      ? mesh.regions
+      : mesh.regions.filter((r) => !excludedNodeIds.has(r.spaceId));
+  // Same length means no room on this floor was removed. Keep the original
+  // array so a stair-only removal does not look like a new mesh.
+  const regions = filteredRegions.length === mesh.regions.length ? mesh.regions : filteredRegions;
+  const alive = new Set(regions.map((r) => r.spaceId));
+  const portals = mesh.portals.filter((p) => {
+    if (excludedEdgeIds.has(p.id)) return false;
+    if (excludedNodeIds.has(p.spaceA)) return false;
+    if (p.spaceB && excludedNodeIds.has(p.spaceB)) return false;
+    if (p.doorGlobalId && excludedNodeIds.has(`door:${p.doorGlobalId}`)) return false;
+    if (!alive.has(p.spaceA)) return false;
+    if (p.spaceB && !alive.has(p.spaceB)) return false;
+    return true;
+  });
+  if (regions === mesh.regions && portals.length === mesh.portals.length) return mesh;
+  return { ...mesh, regions, portals };
+}
+
 export type StoreyNavmesh = {
   storeyId: string;
   regions: NavmeshRegion[];
@@ -1578,10 +1612,13 @@ export function computeEvacuationLoad(
     for (const [linkId, connectors] of connectorsByLink) {
       const onThis = connectors.find((c) => c.storeyId === mesh.storeyId);
       if (!onThis) continue;
-      if (opts.blockedSpaceIds?.has(onThis.spaceId)) continue;
+      const regions = connectorRegionIds(onThis).filter(
+        (id) => mesh.regions.some((r) => r.spaceId === id) && !opts.blockedSpaceIds?.has(id),
+      );
+      if (!regions.length) continue;
       const nodeId = `vertical-evac:${linkId}:${onThis.spaceId}`;
       if (opts.blockedPortalIds?.has(nodeId)) continue;
-      stairNodes.push({ id: nodeId, point: onThis.point, regions: [onThis.spaceId], isExit: true });
+      stairNodes.push({ id: nodeId, point: onThis.point, regions, isExit: true });
     }
   }
 
@@ -1706,7 +1743,145 @@ export type VerticalConnector = {
   storeyId: string;
   spaceId: string;
   point: Point2D;
+  /**
+   * Other same-storey rooms this landing opens into. A stair healed only
+   * onto its well (S1) still meets the corridor on the other side of the door.
+   */
+  reachSpaceIds?: string[];
 };
+
+/** Host room plus any corridor the landing was opened into. */
+export function connectorRegionIds(c: VerticalConnector): string[] {
+  const out: string[] = [];
+  const push = (id: string | null | undefined) => {
+    if (!id || out.includes(id)) return;
+    out.push(id);
+  };
+  push(c.spaceId);
+  for (const id of c.reachSpaceIds ?? []) push(id);
+  return out;
+}
+
+/** A stair well smaller than this, opening into a larger room, lands at that door. */
+const STAIR_WELL_MAX_M2 = 40;
+const STAIR_WELL_NEIGHBOR_FACTOR = 1.5;
+const STAIR_WELL_PORTAL_M = 8;
+
+type PortalLink = { spaceId: string; point: Point2D };
+
+function spaceContainsPoint(space: SpaceFootprint, point: Point2D): boolean {
+  return pointInSpace(point.x, point.y, space.polygon, space.holes ?? []);
+}
+
+/** Opening centres often sit on the boundary. Step them into the room. */
+function portalInsideSpace(space: SpaceFootprint, point: Point2D): Point2D | null {
+  if (spaceContainsPoint(space, point)) return point;
+  const c = polygonCentroid(space.polygon);
+  for (let t = 0.02; t <= 1; t += 0.02) {
+    const next = {
+      x: point.x + (c.x - point.x) * t,
+      y: point.y + (c.y - point.y) * t,
+    };
+    if (Math.hypot(next.x - point.x, next.y - point.y) > 1.2) return null;
+    if (spaceContainsPoint(space, next)) return next;
+  }
+  return null;
+}
+
+/**
+ * Door and opening portals of each space, so a stair stuck in a small well
+ * can land in the larger room it actually opens into.
+ */
+function portalLinksBySpace(
+  graph: ConnectivityGraph,
+  footprints: FootprintsDocument,
+): Map<string, PortalLink[]> {
+  const doorPt = new Map<string, Point2D>();
+  for (const door of footprints.doors ?? []) {
+    if (door.incomplete || !door.point) continue;
+    doorPt.set(door.global_id, { x: door.point.x, y: door.point.y });
+  }
+  const spacesByDoor = new Map<string, string[]>();
+  const out = new Map<string, PortalLink[]>();
+  const add = (spaceId: string, link: PortalLink) => {
+    const list = out.get(spaceId) ?? [];
+    list.push(link);
+    out.set(spaceId, list);
+  };
+  for (const edge of graph.edges) {
+    if (
+      edge.kind === "space_space" &&
+      edge.portal &&
+      edge.source.startsWith("space:") &&
+      edge.target.startsWith("space:")
+    ) {
+      const point = { x: edge.portal.x, y: edge.portal.y };
+      add(edge.source, { spaceId: edge.target, point });
+      add(edge.target, { spaceId: edge.source, point });
+    }
+    if (edge.kind !== "space_door") continue;
+    const doorId = edge.source.startsWith("door:")
+      ? edge.source
+      : edge.target.startsWith("door:")
+        ? edge.target
+        : null;
+    const spaceId = edge.source.startsWith("space:")
+      ? edge.source
+      : edge.target.startsWith("space:")
+        ? edge.target
+        : null;
+    if (!doorId || !spaceId) continue;
+    const list = spacesByDoor.get(doorId) ?? [];
+    if (!list.includes(spaceId)) list.push(spaceId);
+    spacesByDoor.set(doorId, list);
+  }
+  for (const [doorId, spaces] of spacesByDoor) {
+    const point = doorPt.get(doorId.slice("door:".length));
+    if (!point || spaces.length < 2) continue;
+    for (const spaceId of spaces) {
+      for (const other of spaces) {
+        if (other !== spaceId) add(spaceId, { spaceId: other, point });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * A walk tip inside a small stair room is not a place a corridor click can
+ * stand. Land on the door into the larger neighbouring room instead, and
+ * remember that room so the hop is reachable from there.
+ */
+function stairWellLanding(
+  host: SpaceFootprint,
+  tip: Point2D,
+  spaceByGid: Map<string, SpaceFootprint>,
+  linksBySpace: Map<string, PortalLink[]>,
+): { spaceId: string; point: Point2D; reachSpaceIds: string[] } {
+  const hostId = `space:${host.global_id}`;
+  const plain = { spaceId: hostId, point: tip, reachSpaceIds: [] as string[] };
+  const hostArea = spaceArea(host.polygon);
+  if (!(hostArea > 0) || hostArea >= STAIR_WELL_MAX_M2) return plain;
+  let best: { spaceId: string; point: Point2D; area: number } | null = null;
+  for (const link of linksBySpace.get(hostId) ?? []) {
+    const neighbor = spaceByGid.get(link.spaceId.slice("space:".length));
+    if (!neighbor || neighbor.incomplete || neighbor.polygon.length < 3) continue;
+    if (neighbor.storey_global_id !== host.storey_global_id) continue;
+    if (spaceContainsPoint(neighbor, tip)) continue;
+    const area = spaceArea(neighbor.polygon);
+    if (area < hostArea * STAIR_WELL_NEIGHBOR_FACTOR) continue;
+    if (Math.hypot(link.point.x - tip.x, link.point.y - tip.y) > STAIR_WELL_PORTAL_M) continue;
+    const inside = portalInsideSpace(neighbor, link.point);
+    if (!inside) continue;
+    if (!best || area > best.area) best = { spaceId: link.spaceId, point: inside, area };
+  }
+  if (!best) return plain;
+  const reach = new Set<string>([best.spaceId]);
+  if (spaceContainsPoint(host, best.point)) reach.add(hostId);
+  const spaceId = reach.has(hostId) ? hostId : best.spaceId;
+  reach.delete(spaceId);
+  return { spaceId, point: best.point, reachSpaceIds: [...reach] };
+}
 
 /**
  * Landing point for a stair/lift on a storey.
@@ -1801,6 +1976,8 @@ export function buildVerticalConnectors(
   footprints: FootprintsDocument,
 ): Map<string, VerticalConnector[]> {
   const out = new Map<string, VerticalConnector[]>();
+  const spaceByGid = new Map(footprints.spaces.map((s) => [s.global_id, s]));
+  const linksBySpace = portalLinksBySpace(graph, footprints);
   for (const edge of graph.edges) {
     if (edge.kind !== "vertical") continue;
     const linkId =
@@ -1825,11 +2002,13 @@ export function buildVerticalConnectors(
     const centroid = polygonCentroid(space.polygon);
     const point = verticalLandingPoint(footprints, linkId, space.storey_global_id, centroid);
     const host = smallestSpaceAt(footprints, space.storey_global_id, point) ?? space;
+    const landed = stairWellLanding(host, point, spaceByGid, linksBySpace);
     list.push({
       linkId,
       storeyId: space.storey_global_id,
-      spaceId: `space:${host.global_id}`,
-      point,
+      spaceId: landed.spaceId,
+      point: landed.point,
+      reachSpaceIds: landed.reachSpaceIds,
     });
     out.set(linkId, list);
   }
@@ -1854,11 +2033,13 @@ export function buildVerticalConnectors(
         if (list.some((c) => c.storeyId === storey.global_id)) break;
         const host = smallestSpaceAt(footprints, storey.global_id, tip);
         if (!host) continue;
+        const landed = stairWellLanding(host, { x: tip.x, y: tip.y }, spaceByGid, linksBySpace);
         list.push({
           linkId,
           storeyId: storey.global_id,
-          spaceId: `space:${host.global_id}`,
-          point: { x: tip.x, y: tip.y },
+          spaceId: landed.spaceId,
+          point: landed.point,
+          reachSpaceIds: landed.reachSpaceIds,
         });
         break;
       }
@@ -2000,13 +2181,16 @@ export function findMultiStoreyNavmeshPath(
   for (const [linkId, connectors] of connectorsByLink) {
     for (const c of connectors) {
       if (!meshById.has(c.storeyId)) continue;
-      if (!regionByIdPerStorey.get(c.storeyId)?.has(c.spaceId)) continue;
+      const regions = connectorRegionIds(c).filter(
+        (id) =>
+          regionByIdPerStorey.get(c.storeyId)?.has(id) && !opts.blockedSpaceIds?.has(id),
+      );
+      if (!regions.length) continue;
       const connectorKey = `${linkId}@${c.storeyId}`;
       if (opts.blockedConnectorIds?.has(connectorKey)) continue;
-      if (opts.blockedSpaceIds?.has(c.spaceId)) continue;
 
       const id = `vlink:${connectorKey}`;
-      nodes.set(id, { id, storeyId: c.storeyId, point: c.point, regions: [c.spaceId] });
+      nodes.set(id, { id, storeyId: c.storeyId, point: c.point, regions });
       const list = connectorNodeIdsByLink.get(linkId) ?? [];
       list.push(id);
       connectorNodeIdsByLink.set(linkId, list);
@@ -2318,12 +2502,15 @@ export function computeBuildingEvacuationLoad(
     const connectorsByLink = buildVerticalConnectors(connectivityGraph, footprints);
     for (const [linkId, connectors] of connectorsByLink) {
       for (const c of connectors) {
-        if (!regionByIdPerStorey.get(c.storeyId)?.has(c.spaceId)) continue;
+        const regions = connectorRegionIds(c).filter(
+          (id) =>
+            regionByIdPerStorey.get(c.storeyId)?.has(id) && !opts.blockedSpaceIds?.has(id),
+        );
+        if (!regions.length) continue;
         const connectorKey = `${linkId}@${c.storeyId}`;
         if (opts.blockedConnectorIds?.has(connectorKey)) continue;
-        if (opts.blockedSpaceIds?.has(c.spaceId)) continue;
         const id = `vlink-evac:${connectorKey}`;
-        nodes.set(id, { id, storeyId: c.storeyId, point: c.point, regions: [c.spaceId] });
+        nodes.set(id, { id, storeyId: c.storeyId, point: c.point, regions });
         stairNodesOut.push({ id, storeyId: c.storeyId, point: c.point, spaceId: c.spaceId });
         const list = connectorNodeIdsByLink.get(linkId) ?? [];
         list.push(id);
