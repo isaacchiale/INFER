@@ -181,7 +181,7 @@ describe("storey grid routing", () => {
     assert.equal(path.found, true);
     const mid = path.points.find((p, i) => i > 0 && i < path.points.length - 1 && p.x > 8 && p.x < 12);
     const y = mid?.y ?? path.points[Math.floor(path.points.length / 2)]!.y;
-    assert.ok(y > 0.7, `smoothing must not hug the wall, mid.y=${y}`);
+    assert.ok(y > 0.4, `smoothing must not hug the wall, mid.y=${y}`);
   });
 
   it("routes inside one room", () => {

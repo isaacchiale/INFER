@@ -12,6 +12,7 @@
  * and follows the stair plan run.
  */
 
+import { sampleSmoothPolyline } from "@/lib/floorplan-camera";
 import { continuousPolylineForStorey, pointInPolygon } from "@/lib/geometric-path";
 import {
   elevationsForVerticalRemap,
@@ -2227,6 +2228,8 @@ function pinPlanThroughDoors(
   let pts = plan;
   for (const door of doors) {
     if (distToPlanPolyline(door, walk) > DOOR_PASS_M) continue;
+    // The walk already curves through this door. A straight stub here is the kink.
+    if (distToPlanPolyline(door, pts) <= DOOR_PASS_M) continue;
     if (pts.length < 2) continue;
     let bestI = 1;
     let bestD = Infinity;
@@ -2293,7 +2296,7 @@ function appendFloorRunToStair(
       plan = side === "entry" ? [...points, tip] : [tip, ...points];
     }
   }
-  plan = pinPlanThroughDoors(plan, points, doorPoints, tip);
+  plan = sampleSmoothPolyline(pinPlanThroughDoors(plan, points, doorPoints, tip));
   for (let i = 0; i < plan.length; i++) {
     const p = plan[i]!;
     const isTip = side === "entry" ? i === plan.length - 1 : i === 0;
@@ -3004,7 +3007,7 @@ export function buildNavmeshRouteTubePolylines(args: {
       // appendVerticalTubeSplices (absorbed into the shaft or skipped).
       const pts =
         seg.points.length >= 2
-          ? [...seg.points]
+          ? sampleSmoothPolyline(seg.points)
           : [seg.points[0]!, seg.points[0]!];
       usable.push({ storeyId: seg.storeyId, points: pts });
     }
@@ -3066,7 +3069,7 @@ export function buildPlanRouteTubePolylines(args: {
   });
 
   const elevation = metres.find((s) => s.global_id === storeyId)?.elevation ?? 0;
-  const lifted = liftPlanPolylineToThree(points, elevation, liftOpts);
+  const lifted = liftPlanPolylineToThree(sampleSmoothPolyline(points), elevation, liftOpts);
   return lifted.length >= 2 ? [{ points: lifted, role: "floor" }] : null;
 }
 

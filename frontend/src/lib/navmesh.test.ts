@@ -21,6 +21,7 @@ import {
   warmPortalCoreGraphs,
   type StoreyNavmesh,
 } from "./navmesh.ts";
+import { buildStoreyGrids, findGridMultiStoreyPath } from "./storey-grid.ts";
 import { pointInPolygon } from "./geometric-path.ts";
 import type { ConnectivityGraph } from "../types/graph.ts";
 import type { FootprintsDocument } from "../types/footprints.ts";
@@ -1064,7 +1065,7 @@ describe("navmesh", () => {
       assert.deepEqual(byStorey.get("S2")?.point, { x: 2, y: 7 });
     });
 
-    it("lands a stair well on the corridor it opens into", () => {
+    it("keeps a stair well on the route and remembers the corridor it opens into", () => {
       const room = (
         id: string,
         storey: string,
@@ -1182,9 +1183,34 @@ describe("navmesh", () => {
       };
       const near = buildVerticalConnectors(g, fp).get("stair:NEAR")!;
       const onS1 = near.find((c) => c.storeyId === "S1")!;
-      assert.equal(onS1.spaceId, "space:HALL");
-      assert.deepEqual(onS1.point, { x: 4.2, y: 2 });
+      assert.equal(onS1.spaceId, "space:WELL");
+      assert.deepEqual(onS1.point, { x: 1, y: 1 });
+      assert.deepEqual(onS1.reachSpaceIds, ["space:HALL"]);
       const meshes = buildAllStoreyNavmeshes(fp, g);
+      const through = findMultiStoreyNavmeshPath(
+        meshes,
+        g,
+        fp,
+        { storeyId: "S1", point: { x: 6, y: 2 } },
+        { storeyId: "S2", point: { x: 6, y: 2 } },
+      );
+      assert.equal(through.found, true, through.note);
+      assert.ok(through.graphNodeIds.includes("space:WELL"), through.graphNodeIds.join(","));
+      assert.ok(through.graphNodeIds.includes("space:WELL2"), through.graphNodeIds.join(","));
+      const grids = buildStoreyGrids(meshes, fp);
+      const drawn = findGridMultiStoreyPath(
+        grids,
+        meshes,
+        g,
+        fp,
+        { storeyId: "S1", point: { x: 6, y: 2 } },
+        { storeyId: "S2", point: { x: 6, y: 2 } },
+      );
+      assert.equal(drawn.found, true, drawn.note);
+      assert.ok(drawn.graphNodeIds.includes("space:WELL"), drawn.graphNodeIds.join(","));
+      assert.ok(drawn.graphNodeIds.includes("space:WELL2"), drawn.graphNodeIds.join(","));
+      const intoWell = drawn.segments[0]!.points.some((p) => p.x < 4);
+      assert.equal(intoWell, true);
       const result = findMultiStoreyNavmeshPath(
         meshes,
         g,

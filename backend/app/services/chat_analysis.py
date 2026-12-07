@@ -235,6 +235,7 @@ def rank(
     direction: str = "max",
     storey: str | None = None,
     top: int = 1,
+    place: int | None = None,
     ref: str | None = None,
     full: bool = False,
     member: str | None = None,
@@ -252,9 +253,17 @@ def rank(
     if not scored:
         return {"found": False, "query": f"{metric} of {kind}", "reason": f"no {metric} values for these items"}
     scored.sort(key=lambda r: r[1], reverse=direction == "max")
-    top = max(1, int(top))
-    cut = scored[min(top, len(scored)) - 1][1]
-    winners = [r for r in scored if (r[1] >= cut if direction == "max" else r[1] <= cut)]
+    place_n = int(place) if place else 0
+    if place_n:
+        if place_n > len(scored):
+            return {"found": False, "query": f"{metric} of {kind}", "reason": f"only {len(scored)} have a {metric}"}
+        value = scored[place_n - 1][1]
+        winners = [r for r in scored if r[1] == value]
+        top = place_n
+    else:
+        top = max(1, int(top))
+        cut = scored[min(top, len(scored)) - 1][1]
+        winners = [r for r in scored if (r[1] >= cut if direction == "max" else r[1] <= cut)]
     out = {
         "found": True,
         "kind": kind,
@@ -262,6 +271,7 @@ def rank(
         "direction": direction,
         "storey": ctx.storey_name(storey_gid) if storey_gid else None,
         "top": top,
+        "place": place_n or None,
         "compared": len(scored),
         "without_value": len(ids) - len(scored),
         "removed_left_out": removed,

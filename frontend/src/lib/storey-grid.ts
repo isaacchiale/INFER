@@ -82,8 +82,10 @@ const MAX_GATE_WIDTH_M = 2.4;
 const GATE_SEARCH_M = 2;
 /** Pins further than this from any cell of their own region can't be placed on the grid. */
 const PIN_SNAP_M = 1;
-/** Steps closer than 1 m to a wall cost extra: 1 m → ×1, 0.5 m → ×2, 0 m → ×3. */
-const WALL_CLEAR_M = 1;
+/** Steps closer than this to a wall or piece of furniture cost extra.
+ *  1 m made every bed corner bow out into the room. Half a metre is a
+ *  walking offset: the route turns the corner instead of swinging wide. */
+const WALL_CLEAR_M = 0.45;
 const WALL_PENALTY = 2;
 /** String-pull and fillets must stay this far from walls — A* already prefers
  * 1 m, but a taut shortcut was allowed to scrape the inner corner (0 m). */
@@ -250,6 +252,100 @@ function carveCapsule(
     if (members.includes(portalIdx)) return;
     grid.gate[idx] = gateGroupFor(grid, groupByKey, [...members, portalIdx].sort((x, y) => x - y));
   });
+}
+
+/** A stair room this covered is the mesh, not a floor you can cross. */
+const BURIED_ROOM_CELLS = 8;
+
+function isDoorPortal(portal: GridPortal): boolean {
+  return portal.kind === "door" || portal.kind === "exit";
+}
+
+/**
+ * A stair mesh can cover its room and leave only a gap around the back.
+ * Open the door, and stand there, so the route does not walk around to that gap.
+ */
+function keepDoorFooting(
+  grid: StoreyGrid,
+  mesh: StoreyNavmesh,
+  groupByKey: Map<string, number>,
+): void {
+  const counts = new Int32Array(grid.regionIds.length);
+  for (let i = 0; i < grid.region.length; i++) {
+    const r = grid.region[i]!;
+    if (r >= 0) counts[r]!++;
+  }
+  for (let ri = 0; ri < grid.regionIds.length; ri++) {
+    const count = counts[ri]!;
+    if (count > BURIED_ROOM_CELLS) continue;
+    const region = mesh.regions[ri];
+    const poly = region?.polygon;
+    if (!poly || poly.length < 3) continue;
+    let cx = 0;
+    let cy = 0;
+    for (const p of poly) {
+      cx += p.x;
+      cy += p.y;
+    }
+    cx /= poly.length;
+    cy /= poly.length;
+    let portal: GridPortal | null = null;
+    let portalIdx = -1;
+    let bestScore = Infinity;
+    let bestD = 0;
+    for (let i = 0; i < grid.portals.length; i++) {
+      const p = grid.portals[i]!;
+      if (p.a !== ri && p.b !== ri) continue;
+      const d = Math.hypot(p.point.x - cx, p.point.y - cy);
+      // A real door beats a space opening around the back.
+      const score = d + (isDoorPortal(p) ? 0 : 50);
+      if (score < bestScore) {
+        bestScore = score;
+        bestD = d;
+        portal = p;
+        portalIdx = i;
+      }
+    }
+    if (!portal || portalIdx < 0 || !(bestD > 0)) continue;
+    if (count > 0 && !isDoorPortal(portal)) continue;
+    if (count > 0 && nearestRegionCell(grid, portal.point, ri, GATE_SEARCH_M * 2) >= 0) continue;
+    const ux = (cx - portal.point.x) / bestD;
+    const uy = (cy - portal.point.y) / bestD;
+    let inside: Point2D | null = null;
+    for (let t = 0.15; t <= 2.5; t += 0.15) {
+      const x = portal.point.x + ux * t;
+      const y = portal.point.y + uy * t;
+      if (pointInSpace(x, y, poly, region.holes ?? [])) {
+        inside = { x, y };
+        break;
+      }
+    }
+    if (!inside) continue;
+    const idx = cellAt(grid, inside.x, inside.y);
+    if (idx < 0) continue;
+    carveCapsule(grid, groupByKey, portalIdx, portal.point, inside, Math.max(grid.cell, 0.3));
+    grid.region[idx] = ri;
+  }
+}
+
+/** Cell of a buried room that sits at its door, when it has one. */
+function doorLandingCell(grid: StoreyGrid, regionIdx: number): number {
+  let best = -1;
+  let bestD = Infinity;
+  for (let i = 0; i < grid.portals.length; i++) {
+    const portal = grid.portals[i]!;
+    if (!isDoorPortal(portal)) continue;
+    if (portal.a !== regionIdx && portal.b !== regionIdx) continue;
+    const found = nearestRegionCell(grid, portal.point, regionIdx, GATE_SEARCH_M * 2);
+    if (found < 0) continue;
+    const q = cellCentre(grid, found);
+    const d = Math.hypot(q.x - portal.point.x, q.y - portal.point.y);
+    if (d < bestD) {
+      bestD = d;
+      best = found;
+    }
+  }
+  return best;
 }
 
 function portalJoins(portal: GridPortal, r: number): boolean {
@@ -473,6 +569,10 @@ export function buildStoreyGrid(mesh: StoreyNavmesh, footprints: FootprintsDocum
       });
     }
   }
+
+  // A stair mesh can paint over its whole room. Open the door so the landing
+  // stands there, instead of at a gap around the back or out in the corridor.
+  keepDoorFooting(grid, mesh, groupByKey);
 
   computeClearance(grid);
   return grid;
@@ -787,10 +887,10 @@ function appendResampled(out: Point2D[], from: Point2D, to: Point2D, spacing: nu
   }
 }
 
-/** How far a taut corner should sit off the wall before it is filleted.
- *  0.4 m leaves the bend glued to the corner, so the arc cannot grow and
- *  the tube creases. 1 m is the same clearance A* already prefers. */
-const CORNER_STANDOFF_M = 1;
+/** Stop nudging once the bend is already at a walking offset. */
+const CORNER_STANDOFF_M = 0.45;
+/** A corner may slide at most this far from the taut point. */
+const CORNER_NUDGE_M = 0.15;
 
 /** Walk a pin toward higher clearance so taut corners sit ~PULL_CLEAR_M off the wall. */
 function nudgeClear(grid: StoreyGrid, p: Point2D, block: StepBlock | null): Point2D {
@@ -838,6 +938,9 @@ function insetTautCorner(
   if (home < 0) return nudgeClear(grid, corner, block);
   for (let step = 0; step < 16; step++) {
     if (grid.clear[idx]! >= CORNER_STANDOFF_M) break;
+    if (Math.hypot(cellCentre(grid, idx).x - corner.x, cellCentre(grid, idx).y - corner.y) >= CORNER_NUDGE_M) {
+      break;
+    }
     let cand = -1;
     let bestC = grid.clear[idx]!;
     const c = idx % grid.cols;
@@ -851,6 +954,7 @@ function insetTautCorner(
       if (!canStep(grid, idx, v, block)) continue;
       if (grid.clear[v]! <= bestC + 1e-4) continue;
       const centre = cellCentre(grid, v);
+      if (Math.hypot(centre.x - corner.x, centre.y - corner.y) > CORNER_NUDGE_M) continue;
       if (!segmentClear(grid, prev, centre, PULL_CLEAR_M, block)) continue;
       if (!segmentClear(grid, centre, next, PULL_CLEAR_M, block)) continue;
       bestC = grid.clear[v]!;
@@ -1337,6 +1441,18 @@ function collectLandings(
   elevations: ReadonlyMap<string, number>;
 } {
   const gridById = new Map(grids.map((g) => [g.storeyId, g]));
+  const cellsByGrid = new Map<StoreyGrid, Int32Array>();
+  const regionCounts = (grid: StoreyGrid): Int32Array => {
+    const cached = cellsByGrid.get(grid);
+    if (cached) return cached;
+    const counts = new Int32Array(grid.regionIds.length);
+    for (let i = 0; i < grid.region.length; i++) {
+      const r = grid.region[i]!;
+      if (r >= 0) counts[r]!++;
+    }
+    cellsByGrid.set(grid, counts);
+    return counts;
+  };
   const landings = new Map<string, Landing>();
   const landingsByStorey = new Map<string, Landing[]>();
   const landingsByLink = new Map<string, Landing[]>();
@@ -1346,16 +1462,24 @@ function collectLandings(
       if (opts.blockedConnectorIds?.has(key)) continue;
       const grid = gridById.get(c.storeyId);
       if (!grid) continue;
-      const regionIds = connectorRegionIds(c).filter((id) => !opts.blockedSpaceIds?.has(id));
+      const onGrid = (id: string) => grid.regionIds.includes(id);
+      const regionIds = connectorRegionIds(c, opts.blockedSpaceIds, onGrid);
+      const fallbackIds = (c.reachSpaceIds ?? []).filter(
+        (id) => onGrid(id) && !regionIds.includes(id) && !opts.blockedSpaceIds?.has(id),
+      );
       let cell = -1;
-      for (const id of regionIds) {
+      for (const id of [...regionIds, ...fallbackIds]) {
         const regionIdx = grid.regionIds.indexOf(id);
         if (regionIdx < 0) continue;
+        const buried = regionCounts(grid)[regionIdx]! <= BURIED_ROOM_CELLS;
+        const atDoor = buried ? doorLandingCell(grid, regionIdx) : -1;
         const own = cellAt(grid, c.point.x, c.point.y);
         const found =
-          own >= 0 && grid.region[own] === regionIdx
-            ? own
-            : nearestRegionCell(grid, c.point, regionIdx, GATE_SEARCH_M * 5);
+          atDoor >= 0
+            ? atDoor
+            : own >= 0 && grid.region[own] === regionIdx
+              ? own
+              : nearestRegionCell(grid, c.point, regionIdx, GATE_SEARCH_M * 5);
         if (found >= 0) {
           cell = found;
           break;

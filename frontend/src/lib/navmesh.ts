@@ -1612,8 +1612,8 @@ export function computeEvacuationLoad(
     for (const [linkId, connectors] of connectorsByLink) {
       const onThis = connectors.find((c) => c.storeyId === mesh.storeyId);
       if (!onThis) continue;
-      const regions = connectorRegionIds(onThis).filter(
-        (id) => mesh.regions.some((r) => r.spaceId === id) && !opts.blockedSpaceIds?.has(id),
+      const regions = connectorRegionIds(onThis, opts.blockedSpaceIds, (id) =>
+        mesh.regions.some((r) => r.spaceId === id),
       );
       if (!regions.length) continue;
       const nodeId = `vertical-evac:${linkId}:${onThis.spaceId}`;
@@ -1750,19 +1750,27 @@ export type VerticalConnector = {
   reachSpaceIds?: string[];
 };
 
-/** Host room plus any corridor the landing was opened into. */
-export function connectorRegionIds(c: VerticalConnector): string[] {
+/**
+ * The stair room when this floor actually contains it. A shaft that is missing
+ * from the mesh, or blocked, uses the corridor the flight opens into, so the
+ * stair can still be climbed.
+ */
+export function connectorRegionIds(
+  c: VerticalConnector,
+  blocked?: ReadonlySet<string>,
+  available?: (id: string) => boolean,
+): string[] {
+  const open = (id: string | null | undefined): id is string =>
+    !!id && !blocked?.has(id) && (!available || available(id));
+  if (open(c.spaceId)) return [c.spaceId];
   const out: string[] = [];
-  const push = (id: string | null | undefined) => {
-    if (!id || out.includes(id)) return;
-    out.push(id);
-  };
-  push(c.spaceId);
-  for (const id of c.reachSpaceIds ?? []) push(id);
+  for (const id of c.reachSpaceIds ?? []) {
+    if (open(id) && !out.includes(id)) out.push(id);
+  }
   return out;
 }
 
-/** A stair well smaller than this, opening into a larger room, lands at that door. */
+/** A stair well smaller than this, opening into a larger room, keeps that room as a fallback. */
 const STAIR_WELL_MAX_M2 = 40;
 const STAIR_WELL_NEIGHBOR_FACTOR = 1.5;
 const STAIR_WELL_PORTAL_M = 8;
@@ -1848,9 +1856,9 @@ function portalLinksBySpace(
 }
 
 /**
- * A walk tip inside a small stair room is not a place a corridor click can
- * stand. Land on the door into the larger neighbouring room instead, and
- * remember that room so the hop is reachable from there.
+ * A small stair room still owns the landing, so the route walks in through
+ * its door and the graph keeps that room. The larger room it opens into is
+ * only a fallback for when the stair room itself is blocked or missing.
  */
 function stairWellLanding(
   host: SpaceFootprint,
@@ -1876,11 +1884,7 @@ function stairWellLanding(
     if (!best || area > best.area) best = { spaceId: link.spaceId, point: inside, area };
   }
   if (!best) return plain;
-  const reach = new Set<string>([best.spaceId]);
-  if (spaceContainsPoint(host, best.point)) reach.add(hostId);
-  const spaceId = reach.has(hostId) ? hostId : best.spaceId;
-  reach.delete(spaceId);
-  return { spaceId, point: best.point, reachSpaceIds: [...reach] };
+  return { spaceId: hostId, point: tip, reachSpaceIds: [best.spaceId] };
 }
 
 /**
@@ -2181,9 +2185,8 @@ export function findMultiStoreyNavmeshPath(
   for (const [linkId, connectors] of connectorsByLink) {
     for (const c of connectors) {
       if (!meshById.has(c.storeyId)) continue;
-      const regions = connectorRegionIds(c).filter(
-        (id) =>
-          regionByIdPerStorey.get(c.storeyId)?.has(id) && !opts.blockedSpaceIds?.has(id),
+      const regions = connectorRegionIds(c, opts.blockedSpaceIds, (id) =>
+        regionByIdPerStorey.get(c.storeyId)?.has(id) === true,
       );
       if (!regions.length) continue;
       const connectorKey = `${linkId}@${c.storeyId}`;
@@ -2502,9 +2505,8 @@ export function computeBuildingEvacuationLoad(
     const connectorsByLink = buildVerticalConnectors(connectivityGraph, footprints);
     for (const [linkId, connectors] of connectorsByLink) {
       for (const c of connectors) {
-        const regions = connectorRegionIds(c).filter(
-          (id) =>
-            regionByIdPerStorey.get(c.storeyId)?.has(id) && !opts.blockedSpaceIds?.has(id),
+        const regions = connectorRegionIds(c, opts.blockedSpaceIds, (id) =>
+          regionByIdPerStorey.get(c.storeyId)?.has(id) === true,
         );
         if (!regions.length) continue;
         const connectorKey = `${linkId}@${c.storeyId}`;

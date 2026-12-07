@@ -19,3 +19,5 @@ class ChatResponse(BaseModel):
     tool: str | None = None
     arguments: dict = Field(default_factory=dict)
     result: dict | None = None
+    # ollama when that model's tool was kept. fallback when the word matcher answered.
+    source: str = "fallback"

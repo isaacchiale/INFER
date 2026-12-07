@@ -26,7 +26,6 @@ import type {
 import type { FragmentsModel } from "@thatopen/fragments";
 import type { ExportableGeometrySource } from "@/lib/live-scene-export";
 import { LEGEND } from "@/lib/legend-colors";
-import { roundSharpCorners3 } from "@/lib/tube-corners";
 import { buildNavmeshObjects } from "@/viewer/navmesh-batch";
 
 export type ViewerStatusKind = "info" | "error" | "loading";
@@ -392,7 +391,6 @@ export async function createThatOpenRuntime(
   const addTubeMesh = (
     points: Array<{ x: number; y: number; z: number }>,
     role: "floor" | "stair" = "floor",
-    pins?: Array<{ x: number; y: number; z: number }>,
   ) => {
     const simplified = simplifyPolyline(points, ROUTE_TUBE_MAX_POINTS);
     if (simplified.length < 2) return;
@@ -408,20 +406,15 @@ export async function createThatOpenRuntime(
     }
     if (unique.length < 2) return;
 
-    // Stairs stay on the walk centreline: a straight bevel only, so the tube
-    // does not bow into the treads. Floor corners become a short circular arc.
-    // The floor curve is centripetal Catmull-Rom through those samples so a
-    // leftover kink cannot fold the tube mesh flat. Dense samples keep it
-    // from bowing off the walk.
+    // The floor tube follows the 2D walk, which is already rounded. A second
+    // Catmull-Rom pass bows off that line and creases at doors. Stairs stay
+    // on a short bevel so the shaft does not bow into the treads.
     const shaped =
       role === "stair"
         ? chamferPolyline3(unique, TUBE_CHAMFER_MAX_ANGLE, TUBE_CHAMFER_INSET_M)
-        : roundSharpCorners3(unique, pins).map((p) => new THREE.Vector3(p.x, p.y, p.z));
+        : unique;
     if (shaped.length < 2) return;
-    const curve =
-      role === "stair"
-        ? polylineCurve3(shaped)
-        : new THREE.CatmullRomCurve3(shaped, false, "centripetal");
+    const curve = polylineCurve3(shaped);
     const length = Math.max(curve.getLength(), 0.5);
     const tubular = Math.max(
       12,
@@ -476,7 +469,7 @@ export async function createThatOpenRuntime(
         role?: "floor" | "stair";
         pins?: Array<{ x: number; y: number; z: number }>;
       }>) {
-        if (seg.points.length >= 2) addTubeMesh(seg.points, seg.role ?? "floor", seg.pins);
+        if (seg.points.length >= 2) addTubeMesh(seg.points, seg.role ?? "floor");
       }
     } else if (
       Array.isArray(polylines[0]) &&

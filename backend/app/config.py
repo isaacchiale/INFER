@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     # Generous cap for a single-building IFC — guards against an accidental
     # huge upload exhausting disk, not a tight production-grade limit.
     max_upload_mb: int = 500
+    # Local Ollama only. The chat client refuses any host but loopback.
+    chat_ollama_url: str = "http://127.0.0.1:11434"
+    chat_model: str = "qwen2.5:7b-instruct"
+    chat_timeout_s: float = 180.0
 
     @property
     def max_upload_bytes(self) -> int:

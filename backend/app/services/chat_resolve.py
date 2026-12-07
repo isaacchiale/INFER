@@ -33,7 +33,7 @@ _GENERIC = frozenset(
 )
 
 _ASKING = re.compile(r"\b(which|what|where|list|show|find|how many|tell|any|is there|are there)\b")
-_COUNT_Q = re.compile(r"\b(how many|any|is there|are there)\b")
+_COUNT_Q = re.compile(r"\b(how many|how much|any|is there|are there)\b")
 _LIST_Q = re.compile(r"\b(which|what|list|show)\b")
 _COLOUR = re.compile(r"\b(green|red|blue|yellow|orange|purple|pink|colou?r|circles?|shapes?)\b")
 _HEAL = re.compile(r"\b(why|heals?|healed|linked|links?|connect(?:ed|s|ion)?)\b")
@@ -48,7 +48,7 @@ _CODE = re.compile(r"\d+(?:\.\d+)+")
 _ORDINAL = {"first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5"}
 
 _FULL = re.compile(
-    r"\b(list|full list|all of them|every one of them|each of them|in full|show (?:me )?(?:all|every|them all))\b"
+    r"\b(list|full list|all of them|every one of them|each of them|in full|show (?:me )?(?:all|every|them all)|rank all|list all|from (?:biggest|smallest|largest|tiniest))\b"
 )
 _SUPERLATIVES = (
     (r"\b(most|best|highest|greatest) (?:connected|connections?|links?|linked|neighbou?rs?)\b|\bbusiest\b", "connections", "max"),
@@ -163,7 +163,10 @@ def _measure(low: str, named, section, storeys, storey_arg: dict, full: dict) ->
         kind_, metric = _fit(kind, superlative[0])
         top = _TOP_N.search(low)
         args = {"kind": kind_, "metric": metric, "direction": superlative[1], **storey_arg, **full}
-        if top:
+        place = _place(low)
+        if place:
+            args["place"] = place
+        elif top:
             args["top"] = int(top.group(1) or top.group(2))
         if len(named) == 1:
             args["ref"] = named[0][0]
@@ -172,6 +175,8 @@ def _measure(low: str, named, section, storeys, storey_arg: dict, full: dict) ->
         return ToolCall("rank", args)
 
     op = "total" if _TOTAL.search(low) else "average" if _AVERAGE.search(low) else None
+    if op and re.search(r"\b(how many|number of|count of)\b", low):
+        op = None
     if op:
         metric = _metric_word(low) or _DEFAULT_METRIC.get(kind or "")
         if metric:
@@ -205,7 +210,7 @@ _KIND_WORD = (
 )
 _IFC_CLASS = {"window": ("IfcWindow", "window"), "furniture": ("IfcFurnishingElement", "furnishing")}
 _SUBJECT = re.compile(
-    r"\b(?:how many|which|what|is there|are there|any)\s+(?:of\s+the\s+|a\s+|an\s+|any\s+)?([a-z]+)"
+    r"\b(?:how many|how much|which|what|is there|are there|any)\s+(?:of\s+the\s+|a\s+|an\s+|any\s+)?([a-z]+)"
 )
 
 
@@ -255,8 +260,10 @@ def _qualify(low: str, named, storey_arg: dict, full: dict, count_only: bool) ->
     subject = _word_kind(subject_match.group(1)) if subject_match else None
     if subject in _IFC_CLASS and _COUNT_Q.search(low):
         ifc_type, label = _IFC_CLASS[subject]
-        exists = bool(re.search(r"\b(is there|are there|any)\b", low) and not re.search(r"\bhow many\b", low))
-        return ToolCall("ifc_count", {"ifc_type": ifc_type, "label": label, "exists": exists})
+        exists = bool(re.search(r"\b(is there|are there|any)\b", low) and not re.search(r"\b(how many|how much)\b", low))
+        rooms = [h[0] for h in named if h[1] == "space"]
+        where = {"space": rooms[0]} if len(rooms) == 1 else storey_arg
+        return ToolCall("ifc_count", {"ifc_type": ifc_type, "label": label, "exists": exists, **where})
     other = _other_kind(low, subject)
     most = bool(re.search(r"\b(most|fewest|least)\b", low))
     comp = _comparison(low)
@@ -314,7 +321,7 @@ def resolve(ctx: ChatContext, message: str) -> ToolCall:
     section = _section(low)
     pins = bool(ctx.snapshot.origin_node_id and ctx.snapshot.destination_node_id)
     full = {"full": True} if _FULL.search(low) else {}
-    only = {"count_only": True} if _COUNT_Q.search(low) and not _LIST_Q.search(low) else {}
+    only = {"count_only": True} if re.search(r"\b(how many|number of|count of|any|is there|are there)\b", low) and not _LIST_Q.search(low) else {}
     storey_arg = {"storey": storeys[0].name} if len(storeys) == 1 else {}
 
     early = _relation(low, named, section, storey_arg, full)
@@ -332,6 +339,10 @@ def resolve(ctx: ChatContext, message: str) -> ToolCall:
     qualified = _qualify(low, named, storey_arg, full, bool(only))
     if qualified is not None:
         return qualified
+
+    spaces = [h for h in named if h[1] == "space"]
+    if len(spaces) == 1 and section == "door" and re.search(r"\bconnect\w*\b", low):
+        return ToolCall("element", {"ref": spaces[0][0], "doors_only": True, "count_only": bool(only)})
 
     measured = _measure(low, named, section, storeys, storey_arg, full)
     if measured:
@@ -366,6 +377,8 @@ def resolve(ctx: ChatContext, message: str) -> ToolCall:
         storey = storeys[0].name if len(storeys) == 1 else None
         if section in ("door_heal", "space_heal", "ifc_door", "exit"):
             args = {"section": section, **full, **only}
+            if section == "exit" and re.search(r"\bnot\b", low):
+                args["complement"] = True
             if storey:
                 args["storey"] = storey
             return ToolCall("connections", args)
@@ -542,6 +555,22 @@ def _compact_named(text: str, rows: list[tuple[str, str, str]]) -> list[tuple[st
             seen.add(row[0])
             hits.append(row)
     return hits
+
+
+_PLACE_WORD = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
+_PLACE = re.compile(r"\b(\d+)(?:st|nd|rd|th)\b|\b(first|second|third|fourth|fifth)\b")
+
+
+def _place(low: str) -> int | None:
+    """The asked rank, as in '2nd biggest' or 'fifth smallest'. A bare floor name is not a rank."""
+    if not re.search(r"\b(largest|biggest|smallest|tiniest|widest|narrowest|tallest|shortest|highest|lowest)\b", low):
+        return None
+    match = _PLACE.search(low)
+    if not match:
+        return None
+    if match.group(1):
+        return int(match.group(1))
+    return _PLACE_WORD[match.group(2)]
 
 
 def _section(low: str) -> str | None:

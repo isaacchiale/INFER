@@ -263,6 +263,7 @@ def connections(
     storey: str | None = None,
     full: bool = False,
     count_only: bool = False,
+    complement: bool = False,
 ) -> dict:
     """Control-panel connection rows: IFC door, door heal, space heal, or exit."""
     storey_gid = _resolve_storey(ctx, storey) if storey else None
@@ -319,6 +320,10 @@ def connections(
             if n.kind == "door" and n.id not in ctx.excluded
             and (storey_gid is None or n.storey_global_id == storey_gid)
         )
+        if complement:
+            result["total"] = result["among"] - result["total"]
+            result["kind"] = "door"
+            result["complement"] = True
     return result
 
 
@@ -424,7 +429,7 @@ def _footprint_summary(ctx: ChatContext, kind: str, gid: str) -> dict | None:
     return None
 
 
-def element(ctx: ChatContext, ref: str = "") -> dict:
+def element(ctx: ChatContext, ref: str = "", doors_only: bool = False, count_only: bool = False) -> dict:
     nid, matches = ctx.resolve(ref)
     if nid is None:
         return _not_found(ref, matches)
@@ -432,6 +437,8 @@ def element(ctx: ChatContext, ref: str = "") -> dict:
         return {"found": True, "kind": "storey", "node_id": nid, **list_storeys(ctx)}
     n = ctx.nodes[nid]
     edges = [e for e in ctx.graph.edges if nid in (e.source, e.target)]
+    if doors_only:
+        edges = [e for e in edges if (e.target if e.source == nid else e.source).startswith("door:")]
     return {
         "found": True,
         "node_id": nid,
@@ -445,6 +452,8 @@ def element(ctx: ChatContext, ref: str = "") -> dict:
         "footprint": _footprint_summary(ctx, n.kind, n.global_id),
         "link_count": len(edges),
         "links": [_edge_row(ctx, e, nid) for e in edges[:MAX_ROWS]],
+        "doors_only": doors_only,
+        "count_only": count_only,
     }
 
 
@@ -765,16 +774,73 @@ def ifc_props(ctx: ChatContext, ref: str = "") -> dict:
     }
 
 
-def ifc_count(ctx: ChatContext, ifc_type: str = "", label: str = "item", exists: bool = False) -> dict:
+def _ifc_storey_gid(ent) -> str | None:
+    """The building storey that contains this element, walking up from its room.
+
+    Rooms in this file are aggregated into the storey, which get_container does not follow.
+    """
+    import ifcopenshell.util.element as eu
+
+    seen: set[int] = set()
+    current = ent
+    while current is not None and current.id() not in seen:
+        seen.add(current.id())
+        if current.is_a("IfcBuildingStorey"):
+            return current.GlobalId
+        parent = eu.get_container(current)
+        if parent is None:
+            for rel in getattr(current, "Decomposes", []) or []:
+                parent = rel.RelatingObject
+                break
+        current = parent
+    return None
+
+
+def _ifc_space_gid(ent) -> str | None:
+    import ifcopenshell.util.element as eu
+
+    container = eu.get_container(ent)
+    if container is not None and container.is_a("IfcSpace"):
+        return container.GlobalId
+    return None
+
+
+def ifc_count(
+    ctx: ChatContext,
+    ifc_type: str = "",
+    label: str = "item",
+    exists: bool = False,
+    storey: str | None = None,
+    space: str | None = None,
+) -> dict:
     """How many elements of one IFC class the file contains. A count, not a list."""
     ifc = _open_ifc(ctx)
     if ifc is None or not ifc_type:
         return {"found": False, "reason": "no_ifc_file" if ifc is None else "missing type"}
+    space_id = ctx.resolve(space)[0] if space else None
+    if space and (space_id is None or not space_id.startswith("space:")):
+        return {"found": False, "query": space, "reason": "not_found"}
+    space_gid = space_id.split(":", 1)[1] if space_id else None
+    storey_gid = None if space_gid else (_resolve_storey(ctx, storey) if storey else None)
+    if storey and not space_gid and storey_gid is None:
+        return {"found": False, "query": storey, "reason": "storey_not_found"}
     try:
-        total = len(ifc.by_type(ifc_type))
+        elements = list(ifc.by_type(ifc_type))
     except RuntimeError:
-        total = 0  # class not in this file's schema (e.g. IfcFurniture in IFC2X3)
-    return {"found": True, "total": total, "label": label, "exists": exists}
+        elements = []  # class not in this file's schema (e.g. IfcFurniture in IFC2X3)
+    if space_gid:
+        elements = [ent for ent in elements if _ifc_space_gid(ent) == space_gid]
+    elif storey_gid:
+        elements = [ent for ent in elements if _ifc_storey_gid(ent) == storey_gid]
+    room = ctx.nodes[space_id].name if space_id and space_id in ctx.nodes else None
+    return {
+        "found": True,
+        "total": len(elements),
+        "label": label,
+        "exists": exists,
+        "storey": ctx.storey_name(storey_gid) if storey_gid else None,
+        "space": room,
+    }
 
 
 def ifc_search(ctx: ChatContext, query: str = "") -> dict:
@@ -849,11 +915,15 @@ _BOOL = {"type": "boolean"}
 
 TOOL_SCHEMAS = [
     _fn("list_storeys", "List building levels with elevation and room counts."),
-    _fn("find_spaces", "List rooms, optionally on one storey or matching a name.", {"storey": _S, "name": _S}),
+    _fn(
+        "find_spaces",
+        "Rooms. For how many rooms, set count_only true. This is the room count, not list_storeys.",
+        {"storey": _S, "name": _S, "count_only": _BOOL, "full": _BOOL},
+    ),
     _fn(
         "find_by_name",
-        "Search rooms, doors, stairs, lifts, or storeys. Use storey when the question limits the search to one level.",
-        {"query": _S, "kind": {"type": "string", "enum": ["space", "door", "stair", "lift", "storey"]}, "storey": _S},
+        "Doors, stairs, or lifts. For how many doors, kind door and count_only true. Not rank.",
+        {"query": _S, "kind": {"type": "string", "enum": ["space", "door", "stair", "lift", "storey"]}, "storey": _S, "count_only": _BOOL, "full": _BOOL},
     ),
     _fn("element", "Details and links of one room, door, stair or lift by name or id.", {"ref": _S}, ["ref"]),
     _fn("route_explain", "Explain the shortest path and why. Omit origin/destination to use the route on screen.", {"origin": _S, "destination": _S}),
@@ -882,7 +952,7 @@ TOOL_SCHEMAS = [
     _fn("compare", "Compare two or more named items on one measure.", {"refs": {"type": "array", "items": _S}, "metric": _METRIC}),
     _fn(
         "connectivity",
-        "Whether a set is connected, which items are cut off, whether two items reach each other, or whether items can reach a stair or exit.",
+        "Whether rooms are connected or cut off. For the whole building, set kind space and omit storey and target.",
         {"kind": _KIND, "storey": _S, "ref": _S, "other": _S, "target": _KIND, "full": _BOOL},
     ),
     _fn(

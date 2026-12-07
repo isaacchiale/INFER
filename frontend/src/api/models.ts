@@ -262,6 +262,7 @@ export type ChatResponse = {
   tool: string | null;
   arguments: Record<string, unknown>;
   result: Record<string, unknown> | null;
+  source: "ollama" | "fallback";
 };
 
 export async function askModelChat(modelId: string, body: ChatRequest): Promise<ChatResponse> {

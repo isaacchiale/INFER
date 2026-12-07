@@ -125,6 +125,7 @@ def _write_model(settings) -> ConnectivityGraph:
 @pytest.fixture()
 def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CHAT_OLLAMA_URL", "http://127.0.0.1:1")
     get_settings.cache_clear()
     s = get_settings()
     _write_model(s)
@@ -426,6 +427,101 @@ def test_lists_are_previewed_unless_asked_for(settings):
     assert "D7" in render("find_by_name", {**base, "full": True})
 
 
+def test_storey_counts_exits_and_doors_on_a_room(client):
+    doors = _ask(client, "how many doors are there on level 1?")
+    assert doors["tool"] == "find_by_name"
+    assert doors["reply"].startswith("There are") and "no doors" not in doors["reply"]
+
+    exits = _ask(client, "how many exits are there?")
+    assert exits["tool"] == "connections"
+    assert "exits" in exits["reply"] and "width" not in exits["reply"]
+
+    total = _ask(client, "what is the total number of exits?")
+    assert total["tool"] == "connections"
+    assert "width" not in total["reply"]
+
+    linked = _ask(client, "what doors are connected to the lobby?")
+    assert linked["tool"] == "element"
+    assert "separate groups" not in linked["reply"]
+    assert "connects to" in linked["reply"] and "Door" in linked["reply"]
+    assert "footprint" not in linked["reply"]
+
+    counted = _ask(client, "how many doors are connected to the lobby?")
+    assert counted["reply"].endswith("doors.") or counted["reply"].endswith("door.")
+    assert "footprint" not in counted["reply"]
+
+    kept = _ask(client, "how many doors are not exits on level 1?")
+    assert "are not exits" in kept["reply"]
+    assert "are exits" not in kept["reply"].split("not")[0]
+
+
+def test_ollama_storey_query_and_exit_kind_are_corrected(settings):
+    class _Resp:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _Client:
+        def __init__(self, call):
+            self.call = call
+
+        def post(self, url, json):
+            return _Resp({"message": {"tool_calls": [{"function": self.call}]}})
+
+        def close(self):
+            pass
+
+    doors = chat_service.answer(
+        settings,
+        MID,
+        ChatRequest(message="how many doors are there on level 1?"),
+        _Client({"name": "find_by_name", "arguments": {"kind": "door", "storey": "Level 1", "query": "level 1", "count_only": True}}),
+    )
+    assert "no doors" not in doors.reply
+    assert doors.reply.startswith("There are")
+
+    exits = chat_service.answer(
+        settings,
+        MID,
+        ChatRequest(message="how many exits are there?"),
+        _Client({"name": "find_by_name", "arguments": {"kind": "exit", "count_only": True}}),
+    )
+    assert exits.tool == "connections"
+    assert exits.reply != "There are no exits."
+
+    level = chat_service.answer(
+        settings,
+        MID,
+        ChatRequest(message="how much furniture is on level 1?"),
+        _Client({"name": "ifc_count", "arguments": {"ifc_type": "IfcFurnishingElement", "label": "item", "exists": False}}),
+    )
+    assert level.tool == "ifc_count"
+    assert level.arguments.get("storey") == "Level 1"
+    assert level.arguments.get("label") == "furnishing"
+
+    room = chat_service.answer(
+        settings,
+        MID,
+        ChatRequest(message="how much furniture is there in the lobby?"),
+        _Client({"name": "ifc_count", "arguments": {"ifc_type": "IfcFurnishingElement", "label": "item"}}),
+    )
+    assert room.arguments.get("space") == "Lobby"
+
+    ranked = chat_service.answer(
+        settings,
+        MID,
+        ChatRequest(message="rank all the rooms from biggest to smallest"),
+        _Client({"name": "rank", "arguments": {"kind": "space", "metric": "area", "direction": "max", "top": 1}}),
+    )
+    assert ranked.arguments.get("full") is True
+    assert "biggest to smallest" in ranked.reply
+    assert ranked.reply.count("\n- ") > 1
+
+
 def test_list_them_all_uses_the_previous_question(settings):
     reply = chat_service.answer(
         settings,
@@ -433,6 +529,7 @@ def test_list_them_all_uses_the_previous_question(settings):
         ChatRequest(message="list them all", prior_message="are all the rooms connected?"),
     )
     assert reply.tool == "connectivity"
+    assert reply.source == "fallback"
     assert reply.arguments.get("full") is True
     assert reply.reply.startswith("All 5 live rooms")
 

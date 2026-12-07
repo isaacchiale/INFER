@@ -4,7 +4,12 @@ import { askModelChat, type ChatRequest } from "@/api/models";
 import { cn } from "@/lib/utils";
 import { useModelData } from "@/state/infer-store";
 
-type Message = { role: "user" | "bot" | "error"; text: string; tool?: string | null };
+type Message = {
+  role: "user" | "bot" | "error";
+  text: string;
+  tool?: string | null;
+  source?: "ollama" | "fallback" | null;
+};
 
 /** Keep in step with `_EXPAND` in backend/app/services/chat.py. */
 function isListFollowUp(message: string): boolean {
@@ -128,7 +133,10 @@ export function ChatPopup() {
     setBusy(true);
     try {
       const res = await askModelChat(backendModelId, body);
-      setMessages((m) => [...m, { role: "bot", text: res.reply, tool: res.tool }]);
+      setMessages((m) => [
+        ...m,
+        { role: "bot", text: res.reply, tool: res.tool, source: res.source },
+      ]);
     } catch (err) {
       setMessages((m) => [
         ...m,
@@ -225,7 +233,11 @@ export function ChatPopup() {
             )}
           >
             {m.text}
-            {m.tool && <div className="mt-1 text-xs opacity-60">tool: {m.tool}</div>}
+            {(m.tool || m.source) && (
+              <div className="mt-1 text-xs opacity-60">
+                {[m.tool ? `tool: ${m.tool}` : "", m.source ?? ""].filter(Boolean).join(" · ")}
+              </div>
+            )}
           </div>
         ))}
         {busy && <p className="text-muted-foreground">Looking it up…</p>}

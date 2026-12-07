@@ -89,47 +89,83 @@ export function cornerPolyline(points: Point2[]): Point2[] {
   return out;
 }
 
+function centripetalControls(points: Point2[], i: number): [Point2, Point2, Point2, Point2] {
+  const n = points.length;
+  const at = (k: number) => points[Math.max(0, Math.min(n - 1, k))]!;
+  const knot = (a: Point2, b: Point2) => Math.sqrt(Math.hypot(b.x - a.x, b.y - a.y));
+  const p0 = at(i - 1);
+  const p1 = at(i);
+  const p2 = at(i + 1);
+  const p3 = at(i + 2);
+  const d1 = knot(p0, p1);
+  const d2 = knot(p1, p2);
+  const d3 = knot(p2, p3);
+  let c1x: number;
+  let c1y: number;
+  let c2x: number;
+  let c2y: number;
+  // Conversion from Yuksel et al., "Parameterization and Applications of Catmull-Rom Curves".
+  if (d1 < 1e-9 || d2 < 1e-9) {
+    c1x = p1.x + (p2.x - p1.x) / 3;
+    c1y = p1.y + (p2.y - p1.y) / 3;
+  } else {
+    const a = 2 * d1 * d1 + 3 * d1 * d2 + d2 * d2;
+    const m = 3 * d1 * (d1 + d2);
+    c1x = (d1 * d1 * p2.x - d2 * d2 * p0.x + a * p1.x) / m;
+    c1y = (d1 * d1 * p2.y - d2 * d2 * p0.y + a * p1.y) / m;
+  }
+  if (d3 < 1e-9 || d2 < 1e-9) {
+    c2x = p2.x - (p2.x - p1.x) / 3;
+    c2y = p2.y - (p2.y - p1.y) / 3;
+  } else {
+    const b = 2 * d3 * d3 + 3 * d3 * d2 + d2 * d2;
+    const m = 3 * d3 * (d3 + d2);
+    c2x = (d3 * d3 * p1.x - d2 * d2 * p3.x + b * p2.x) / m;
+    c2y = (d3 * d3 * p1.y - d2 * d2 * p3.y + b * p2.y) / m;
+  }
+  return [p1, { x: c1x, y: c1y }, { x: c2x, y: c2y }, p2];
+}
+
+function cubicAt(p0: Point2, c1: Point2, c2: Point2, p3: Point2, t: number): Point2 {
+  const u = 1 - t;
+  const uu = u * u;
+  const tt = t * t;
+  return {
+    x: uu * u * p0.x + 3 * uu * t * c1.x + 3 * u * tt * c2.x + tt * t * p3.x,
+    y: uu * u * p0.y + 3 * uu * t * c1.y + 3 * u * tt * c2.y + tt * t * p3.y,
+  };
+}
+
 export function smoothPolylinePathD(points: Point2[]): string {
   const n = points.length;
   if (n < 2) return "";
   if (n === 2) return `M${points[0]!.x} ${points[0]!.y} L${points[1]!.x} ${points[1]!.y}`;
-  const at = (i: number) => points[Math.max(0, Math.min(n - 1, i))]!;
-  const knot = (a: Point2, b: Point2) => Math.sqrt(Math.hypot(b.x - a.x, b.y - a.y));
   let d = `M${points[0]!.x} ${points[0]!.y}`;
   for (let i = 0; i < n - 1; i++) {
-    const p0 = at(i - 1);
-    const p1 = at(i);
-    const p2 = at(i + 1);
-    const p3 = at(i + 2);
-    const d1 = knot(p0, p1);
-    const d2 = knot(p1, p2);
-    const d3 = knot(p2, p3);
-    let c1x: number;
-    let c1y: number;
-    let c2x: number;
-    let c2y: number;
-    // Conversion from Yuksel et al., "Parameterization and Applications of Catmull-Rom Curves".
-    if (d1 < 1e-9 || d2 < 1e-9) {
-      c1x = p1.x + (p2.x - p1.x) / 3;
-      c1y = p1.y + (p2.y - p1.y) / 3;
-    } else {
-      const a = 2 * d1 * d1 + 3 * d1 * d2 + d2 * d2;
-      const m = 3 * d1 * (d1 + d2);
-      c1x = (d1 * d1 * p2.x - d2 * d2 * p0.x + a * p1.x) / m;
-      c1y = (d1 * d1 * p2.y - d2 * d2 * p0.y + a * p1.y) / m;
-    }
-    if (d3 < 1e-9 || d2 < 1e-9) {
-      c2x = p2.x - (p2.x - p1.x) / 3;
-      c2y = p2.y - (p2.y - p1.y) / 3;
-    } else {
-      const b = 2 * d3 * d3 + 3 * d3 * d2 + d2 * d2;
-      const m = 3 * d3 * (d3 + d2);
-      c2x = (d3 * d3 * p1.x - d2 * d2 * p3.x + b * p2.x) / m;
-      c2y = (d3 * d3 * p1.y - d2 * d2 * p3.y + b * p2.y) / m;
-    }
-    d += ` C${c1x} ${c1y} ${c2x} ${c2y} ${p2.x} ${p2.y}`;
+    const [, c1, c2, p2] = centripetalControls(points, i);
+    d += ` C${c1.x} ${c1.y} ${c2.x} ${c2.y} ${p2.x} ${p2.y}`;
   }
   return d;
+}
+
+/** The same curve the 2D route strokes, sampled so a tube can follow it. */
+export function sampleSmoothPolyline(points: Point2[], spacing = 0.08): Point2[] {
+  const corners = cornerPolyline(points);
+  const n = corners.length;
+  if (n < 2) return corners;
+  if (n === 2) return corners;
+  const out: Point2[] = [corners[0]!];
+  for (let i = 0; i < n - 1; i++) {
+    const [p1, c1, c2, p2] = centripetalControls(corners, i);
+    const len = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const steps = Math.max(1, Math.ceil(len / Math.max(spacing, 1e-6)));
+    for (let s = 1; s <= steps; s++) {
+      const next = cubicAt(p1, c1, c2, p2, s / steps);
+      const prev = out[out.length - 1]!;
+      if (Math.hypot(next.x - prev.x, next.y - prev.y) > 1e-6) out.push(next);
+    }
+  }
+  return out;
 }
 
 /**

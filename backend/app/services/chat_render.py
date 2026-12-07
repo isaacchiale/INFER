@@ -74,6 +74,11 @@ def _find_by_name(r: dict) -> str:
             if n == 0:
                 return f"None of the {total} doors are exits{where}."
             return f"{n} of {total} doors {'is an exit' if n == 1 else 'are exits'}{where}."
+        if r.get("complement") and r.get("among") is not None:
+            n, total = r["total"], r["among"]
+            if n == 0:
+                return f"None of the {total} doors are not exits{where}."
+            return f"{n} of {total} doors are not exits{where}."
         kind = r.get("kind") or "match"
         return _there_are(r["total"], kind, where)
     rows = [_match_line(m) for m in r["matches"]]
@@ -90,6 +95,18 @@ def _find_by_name(r: dict) -> str:
 
 
 def _element(r: dict) -> str:
+    if r.get("doors_only"):
+        names = []
+        for edge in r["links"]:
+            if edge["to"] not in names:
+                names.append(edge["to"])
+        name = r["name"] or r["global_id"]
+        if r.get("count_only"):
+            word = "door" if len(names) == 1 else "doors"
+            return f"{name} has {len(names)} {word}."
+        if not names:
+            return f"{name} has no doors."
+        return f"{name} connects to {len(names)} doors: " + ", ".join(names) + "."
     if r.get("kind") == "storey":
         return _list_storeys(r)
     kind = {"space": "Region", "door": "Door", "stair": "Stair", "lift": "Lift"}.get(r["kind"], r["kind"])
@@ -251,7 +268,12 @@ def _ifc_search(r: dict) -> str:
 
 
 def _ifc_count(r: dict) -> str:
-    body = _there_are(r["total"], r.get("label") or "item")[:-1] + " in the IFC file."
+    place = (
+        f" in {r['space']}" if r.get("space")
+        else f" on {r['storey']}" if r.get("storey")
+        else " in the IFC file"
+    )
+    body = _there_are(r["total"], r.get("label") or "item")[:-1] + place + "."
     if not r.get("exists"):
         return body
     return ("Yes. " if r["total"] else "No. ") + body
@@ -326,7 +348,36 @@ def _cmp_phrase(op: str, value: float, unit: str) -> str:
     return f"{words.get(op, op)} {shown} {noun}"
 
 
+def _nth(n: int) -> str:
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
 def _rank(r: dict) -> str:
+    if r.get("place"):
+        word = _SUPER.get((r["metric"], r["direction"]), f"{r['direction']} {r['metric']}")
+        winners = r["winners"]
+        shown = _value(r["metric"], winners[0]["value"]) if winners else ""
+        noun = _noun(r["kind"], len(winners))
+        if len(winners) == 1:
+            head = f"The {_nth(r['place'])} {word} {noun} is {winners[0]['name']}: {shown}."
+        else:
+            names = ", ".join(w["name"] for w in winners[:-1]) + " and " + winners[-1]["name"]
+            head = f"The {_nth(r['place'])} {word} {noun} are {names}, each {shown}."
+        if r.get("ranking"):
+            head += "\nFull ranking:\n" + _lines(
+                [f"{i}. {w['name']}: {_value(r['metric'], w['value'])}" for i, w in enumerate(r["ranking"], 1)]
+            )
+        return head
+    if r.get("ranking") and r.get("full") and not r.get("place"):
+        sense = "biggest to smallest" if r["direction"] == "max" else "smallest to biggest"
+        if r["metric"] != "area":
+            sense = f"{_SUPER.get((r['metric'], r['direction']), r['metric'])} first"
+        rows = [f"{i}. {w['name']}: {_value(r['metric'], w['value'])}" for i, w in enumerate(r["ranking"], 1)]
+        return f"{r['compared']} {_noun(r['kind'], r['compared'])}, {sense}:\n" + _lines(rows)
     if r.get("metric") == "count":
         member = _noun(r.get("member") or "space", 2)
         word = "most" if r["direction"] == "max" else "fewest"
