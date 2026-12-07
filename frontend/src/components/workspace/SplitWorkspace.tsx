@@ -8,6 +8,7 @@ import { Box, GitFork, LayoutGrid, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { GraphViewer } from "@/components/graph/GraphViewer";
 import { FloorplanViewer } from "@/components/floorplan/FloorplanViewer";
+import { ChatPopup } from "@/components/chat/ChatPopup";
 
 export type PaneId = "model3d" | "floorplan" | "graph";
 
@@ -244,6 +245,7 @@ export function SplitWorkspace({ modelPane }: { modelPane: ReactNode }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      <ChatPopup />
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border bg-surface-raised px-2">
         <span className="mr-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
           Panes
