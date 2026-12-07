@@ -42,6 +42,10 @@ curl.exe -F "file=@C:\path\to\building.ifc" http://127.0.0.1:8000/models
 
 Extract returns normalised JSON (`schema_version: 1.0`) with `storeys`, `spaces`, `doors`, `stairs`, `lifts`, and `exit_candidates` (deterministic name heuristics). Source IFC bytes are never modified.
 
+## Building data chat
+
+`POST /models/{model_id}/chat` answers questions from the derived data. Python matches the question to one operation and fills a fixed sentence from the names and numbers that operation returns. Nothing is sent off the machine.
+
 ## Tests
 
 ```powershell

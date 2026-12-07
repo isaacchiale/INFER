@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import Settings, get_settings
-from app.routers import models, route_shares, routing
+from app.routers import chat, models, route_shares, routing
 from app.services import storage
 
 # Independent of the upload-triggered sweep in storage.save_route_share — a
@@ -64,6 +64,7 @@ def create_app() -> FastAPI:
     application.include_router(models.router)
     application.include_router(routing.router)
     application.include_router(route_shares.router)
+    application.include_router(chat.router)
     return application
 
 

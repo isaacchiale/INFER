@@ -185,23 +185,43 @@ export async function rehealModelGraph(
   modelId: string,
   excludedNodeIds: string[],
   variant: "geometry" = "geometry",
+  signal?: AbortSignal,
+  clientGen?: number,
+  full = false,
+  focusNodeIds: string[] = [],
 ): Promise<ConnectivityGraph> {
   const q = new URLSearchParams({ variant });
   const response = await fetch(`${apiBase}/models/${modelId}/graph/live?${q}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ excluded_node_ids: excludedNodeIds }),
+    body: JSON.stringify({
+      excluded_node_ids: excludedNodeIds,
+      ...(clientGen != null ? { client_gen: clientGen } : {}),
+      ...(full ? { full: true } : {}),
+      ...(focusNodeIds.length ? { focus_node_ids: focusNodeIds } : {}),
+    }),
+    signal,
   });
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as ConnectivityGraph;
 }
 
+/** Tell the server to drop a live reheal older than `clientGen`. */
+export function cancelLiveReheal(modelId: string, clientGen: number): void {
+  void fetch(`${apiBase}/models/${modelId}/graph/live/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_gen: clientGen }),
+  }).catch(() => {});
+}
+
 export async function getModelGraph(
   modelId: string,
   variant: "ifc" | "geometry" | "topologic" = "ifc",
+  signal?: AbortSignal,
 ): Promise<ConnectivityGraph> {
   const q = new URLSearchParams({ variant });
-  const response = await fetch(`${apiBase}/models/${modelId}/graph?${q}`, noStore);
+  const response = await fetch(`${apiBase}/models/${modelId}/graph?${q}`, { ...noStore, signal });
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as ConnectivityGraph;
 }
@@ -224,6 +244,34 @@ export async function computeModelRoute(
   });
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as RouteResult;
+}
+
+export type ChatRequest = {
+  message: string;
+  /** Previous question, sent only for a bare "list them all" / "show all". */
+  prior_message?: string | null;
+  graph_variant: "ifc" | "geometry" | "topologic";
+  excluded_node_ids: string[];
+  excluded_edge_ids: string[];
+  origin_node_id: string | null;
+  destination_node_id: string | null;
+};
+
+export type ChatResponse = {
+  reply: string;
+  tool: string | null;
+  arguments: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+};
+
+export async function askModelChat(modelId: string, body: ChatRequest): Promise<ChatResponse> {
+  const response = await fetch(`${apiBase}/models/${modelId}/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as ChatResponse;
 }
 
 export async function buildModelFootprints(
