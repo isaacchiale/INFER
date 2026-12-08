@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   buildActiveStoreyRouteTubePoints,
   buildNavmeshRouteTubePolylines,
+  buildPlanRouteTubePolylines,
   buildRouteTubePolylines,
   buildVerticalTubeSplice,
   clipWalkPathToElevations,
@@ -215,6 +216,38 @@ describe("route-tube", () => {
       }),
       null,
     );
+  });
+
+  it("keeps the tube on the building when a wall outline is still in millimetres", () => {
+    const strayWall = {
+      global_id: "W_MM",
+      storey_global_id: "S1",
+      polygon: [
+        { x: 10_000_000, y: 10_000_000 },
+        { x: 10_000_400, y: 10_000_000 },
+        { x: 10_000_400, y: 10_000_200 },
+        { x: 10_000_000, y: 10_000_200 },
+      ],
+      incomplete: false,
+      method: "ifc_placement_bbox",
+    };
+    const withStray = { ...footprints, walls: [strayWall] } as FootprintsDocument;
+    const clean = buildPlanRouteTubePolylines({
+      points: [{ x: 2, y: 5 }, { x: 18, y: 5 }],
+      storeyId: "S1",
+      footprints,
+      modelBounds: localBounds,
+    });
+    const stray = buildPlanRouteTubePolylines({
+      points: [{ x: 2, y: 5 }, { x: 18, y: 5 }],
+      storeyId: "S1",
+      footprints: withStray,
+      modelBounds: localBounds,
+    });
+    assert.ok(clean && stray);
+    const a = clean![0]!.points[0]!;
+    const b = stray![0]!.points[0]!;
+    assert.ok(Math.hypot(a.x - b.x, a.z - b.z) < 1e-6, `tube moved ${b.x},${b.z}`);
   });
 
   it("lifts with centre-delta for local and survey-scale footprints", () => {

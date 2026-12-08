@@ -12,7 +12,7 @@
  * and follows the stair plan run.
  */
 
-import { sampleSmoothPolyline } from "@/lib/floorplan-camera";
+import { inPlanFrame, planFrameFromCore, sampleSmoothPolyline } from "@/lib/floorplan-camera";
 import { continuousPolylineForStorey, pointInPolygon } from "@/lib/geometric-path";
 import {
   elevationsForVerticalRemap,
@@ -51,17 +51,21 @@ export function footprintPlanBounds(doc: FootprintsDocument): PlanBounds | null 
   let maxX = -Infinity;
   let maxY = -Infinity;
   let any = false;
+  const core: { x: number; y: number }[] = [];
+  for (const s of doc.spaces) {
+    if (s.incomplete) continue;
+    for (const p of s.polygon) core.push(p);
+  }
+  const frame = planFrameFromCore(core);
   const push = (x: number, y: number) => {
+    if (frame && !inPlanFrame({ x, y }, frame)) return;
     any = true;
     minX = Math.min(minX, x);
     minY = Math.min(minY, y);
     maxX = Math.max(maxX, x);
     maxY = Math.max(maxY, y);
   };
-  for (const s of doc.spaces) {
-    if (s.incomplete) continue;
-    for (const p of s.polygon) push(p.x, p.y);
-  }
+  for (const p of core) push(p.x, p.y);
   for (const d of doc.doors) {
     if (d.point && !d.incomplete) push(d.point.x, d.point.y);
   }

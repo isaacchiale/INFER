@@ -8,6 +8,7 @@
  */
 
 import * as THREE from "three";
+import { robustObjectBounds } from "@/lib/robust-bounds";
 import {
   threePositionToPlanPose,
   type ViewerCameraPose,
@@ -872,16 +873,23 @@ export async function createThatOpenRuntime(
   const refreshOrbitTarget = () => {
     const box = new THREE.Box3();
     for (const [, model] of fragments.list) {
+      const object = (model as { object?: THREE.Object3D }).object;
+      const tight = object ? robustObjectBounds(object) : null;
+      if (tight) {
+        box.union(
+          new THREE.Box3(
+            new THREE.Vector3(tight.minX, tight.minY, tight.minZ),
+            new THREE.Vector3(tight.maxX, tight.maxY, tight.maxZ),
+          ),
+        );
+        continue;
+      }
       try {
         const b = (model as { box?: THREE.Box3 }).box;
-        if (b && !b.isEmpty()) {
-          box.union(b);
-          continue;
-        }
+        if (b && !b.isEmpty()) box.union(b);
       } catch {
-        /* fall through */
+        /* placement box unavailable */
       }
-      box.expandByObject((model as { object: THREE.Object3D }).object);
     }
     if (box.isEmpty()) {
       hasOrbitTarget = false;
