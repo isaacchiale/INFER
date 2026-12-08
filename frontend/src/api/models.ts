@@ -265,6 +265,39 @@ export type ChatResponse = {
   source: "ollama" | "fallback";
 };
 
+export type ChatModelStatus = "idle" | "loading" | "ready" | "offline";
+
+export async function getChatModelStatus(): Promise<{ state: ChatModelStatus; progress: number }> {
+  try {
+    const response = await fetch(`${apiBase}/chat/status`);
+    if (!response.ok) return { state: "offline", progress: 0 };
+    const body = (await response.json()) as { state?: ChatModelStatus; progress?: number };
+    const progress = typeof body.progress === "number" ? body.progress : 0;
+    if (body.state === "loading" || body.state === "ready" || body.state === "offline") {
+      return { state: body.state, progress };
+    }
+    return { state: "idle", progress: 0 };
+  } catch {
+    return { state: "offline", progress: 0 };
+  }
+}
+
+/** Load the local chat model and read the tool list for this building. */
+export function warmChatModel(modelId: string): void {
+  void fetch(`${apiBase}/chat/warm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model_id: modelId }),
+  }).catch(() => {});
+}
+
+/** Unload it. sendBeacon still leaves during a refresh or a closed tab. */
+export function coolChatModel(): void {
+  const url = `${apiBase}/chat/cool`;
+  if (typeof navigator !== "undefined" && navigator.sendBeacon?.(url)) return;
+  void fetch(url, { method: "POST", keepalive: true }).catch(() => {});
+}
+
 export async function askModelChat(modelId: string, body: ChatRequest): Promise<ChatResponse> {
   const response = await fetch(`${apiBase}/models/${modelId}/chat`, {
     method: "POST",

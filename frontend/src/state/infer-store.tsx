@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import type { ConnectivityGraph, RouteResult } from "@/types/graph";
-import type { EntitiesExtract } from "@/api/models";
+import { coolChatModel, warmChatModel, type EntitiesExtract } from "@/api/models";
 import type { FootprintsDocument, Point2D } from "@/types/footprints";
 import type { ViewerCameraPose, ThreeAabb, Mat4Elements } from "@/lib/viewer-camera-pose";
 import type { ExportableGeometrySource } from "@/lib/live-scene-export";
@@ -532,6 +532,28 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
     if (!backendModelId) return;
     saveExclusions(backendModelId, excludedNodeIds, excludedEdgeIds);
   }, [backendModelId, excludedNodeIds, excludedEdgeIds]);
+
+  // The chat model stays loaded while a building is open, and the first ping
+  // reads the short tool list so a question can reuse that work.
+  // Closing the building unloads it. A refresh unloads too; the next open loads again.
+  const openModelRef = useRef(backendModelId);
+  useEffect(() => {
+    const previous = openModelRef.current;
+    openModelRef.current = backendModelId;
+    if (!backendModelId) {
+      if (previous) coolChatModel();
+      return;
+    }
+    const modelId = backendModelId;
+    warmChatModel(modelId);
+    const timer = window.setInterval(() => warmChatModel(modelId), 60_000);
+    const onPageHide = () => coolChatModel();
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [backendModelId]);
 
   const setConnectivityGraphOnly = useCallback((graph: ConnectivityGraph) => {
     setConnectivityGraph(graph);

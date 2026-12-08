@@ -427,6 +427,20 @@ def test_lists_are_previewed_unless_asked_for(settings):
     assert "D7" in render("find_by_name", {**base, "full": True})
 
 
+def test_live_rooms_on_a_level_leave_out_removed(client):
+    live = _ask(client, "how many live rooms are on level 1?", excluded_node_ids=["space:b"])
+    assert live["tool"] == "find_spaces"
+    assert live["arguments"].get("live_only") is True
+    assert live["result"]["total"] == 2
+    assert live["result"]["among"] == 3
+    assert live["reply"] == "2 of 3 rooms on Level 1 are live."
+
+    whole = _ask(client, "how many rooms are on level 1?", excluded_node_ids=["space:b"])
+    assert whole["tool"] == "find_spaces"
+    assert whole["arguments"].get("live_only") is not True
+    assert whole["result"]["total"] == 3
+
+
 def test_storey_counts_exits_and_doors_on_a_room(client):
     doors = _ask(client, "how many doors are there on level 1?")
     assert doors["tool"] == "find_by_name"
@@ -542,3 +556,261 @@ def test_ifc_props_reads_one_element(settings):
     r = run_tool(_ctx(settings), "ifc_props", {"ref": gid})
     assert r["found"] and r["global_id"] == gid and r["ifc_type"]
     assert storage.ifc_path(settings, MID).read_bytes() == before
+
+
+def test_new_operations_answer_from_rules(client):
+    summary = _ask(client, "give me an overview of the building")
+    assert summary["tool"] == "building_summary" and summary["source"] == "rules"
+    assert "2 storeys" in summary["reply"] and "2 stairs" in summary["reply"]
+
+    level = _ask(client, "summarise level 1")
+    assert level["tool"] == "storey_summary"
+    assert "3 rooms" in level["reply"] and "Stair S" in level["reply"]
+
+    storeys = _ask(client, "how many storeys does the building have?")
+    assert storeys["tool"] == "list_storeys" and storeys["reply"].startswith("2 storeys")
+
+    breakdown = _ask(client, "what percentage of the area is on level 1?")
+    assert breakdown["tool"] == "breakdown" and "60%" in breakdown["reply"]
+
+    stairs = _ask(client, "how many stairs are there on level 2?")
+    assert stairs["result"]["total"] == 2
+
+
+def test_place_questions(client):
+    where = _ask(client, "which level is the roof hall on?")
+    assert where["tool"] == "locate" and "Level 2" in where["reply"]
+
+    near = _ask(client, "neighbours of the corridor")
+    assert near["tool"] == "neighbors"
+    assert {"Lobby", "Office", "Roof Store"} <= {m["name"] for m in near["result"]["rooms"]}
+
+    border = _ask(client, "what rooms border the roof hall?")
+    assert border["tool"] == "neighbors"
+
+    size = _ask(client, "how big is the lobby?")
+    assert size["tool"] == "measure" and "16 m²" in size["reply"]
+
+    missing = _ask(client, "how tall is door 1?")
+    assert missing["reply"].startswith("The data has no height for Door 1.")
+
+    reach = _ask(client, "which rooms can i reach from the lobby?")
+    assert reach["tool"] == "connectivity" and reach["result"]["group_size"] == 5
+    assert "Roof Store" in reach["reply"]
+
+
+def test_walking_distance_and_within(client):
+    far = _ask(client, "how far is the lobby from the roof store?")
+    assert far["tool"] == "distance" and far["result"]["reachable"]
+    assert far["result"]["metres"] >= far["result"]["straight_m"]
+
+    pinned = _ask(client, "how far is it?", origin_node_id="space:a", destination_node_id="space:c")
+    assert pinned["tool"] == "distance" and pinned["result"]["b"] == "Roof Hall"
+
+    steps = _ask(client, "how many rooms can be reached from the lobby within 1 step?")
+    assert steps["tool"] == "within"
+    assert {m["name"] for m in steps["result"]["matches"]} == {"Office", "Corridor"}
+
+
+def test_vertical_and_step_free(client):
+    serves = _ask(client, "which floors does stair s serve?")
+    assert serves["tool"] == "vertical_links"
+    assert "Level 1" in serves["reply"] and "Level 2" in serves["reply"]
+
+    between = _ask(client, "how do i get from level 1 to level 2?")
+    assert between["tool"] == "vertical_links"
+
+    no_stairs = _ask(client, "can i get from the lobby to the roof hall without stairs?")
+    assert no_stairs["tool"] == "step_free"
+    assert no_stairs["result"]["metres"] is None and no_stairs["result"]["normal_m"]
+
+
+def test_weak_points_and_removal(client):
+    none = _ask(client, "which doors are critical?")
+    assert none["tool"] == "critical_points" and none["result"]["total"] == 0
+
+    weak = _ask(client, "which doors are critical?", excluded_node_ids=["door:d1"])
+    assert [p["name"] for p in weak["result"]["items"]] == ["Door 2"]
+    assert "Lobby" in weak["reply"]
+
+    stair = _ask(client, "what if stair s is removed, can every room reach a stair?")
+    assert stair["tool"] == "what_if_removed" and stair["arguments"]["target"] == "stair"
+
+    live = _ask(client, "is door 3 open?")
+    assert live["reply"] == "Yes. Door 3 is live."
+    gone = _ask(client, "is the office removed?", excluded_node_ids=["space:b"])
+    assert gone["reply"].startswith("Yes. Office is removed")
+
+    removed = _ask(client, "how many stairs are removed?")
+    assert removed["reply"] == "None of the 2 stairs are removed."
+
+
+def test_route_extras(client):
+    pins = dict(origin_node_id="space:a", destination_node_id="space:c")
+    alt = _ask(client, "is there another route?", **pins)
+    assert alt["tool"] == "alternative_route"
+    assert "Stair T" in alt["result"]["second_via"]
+
+    avoid = _ask(client, "route from the lobby to the roof hall avoiding stair s")
+    assert avoid["tool"] == "route_explain" and avoid["arguments"]["avoid"]
+    assert "stair:s" not in avoid["result"]["node_ids"]
+
+    via = _ask(client, "route from the lobby to the roof hall via the corridor")
+    assert "space:e" in via["result"]["node_ids"]
+
+    stairs = _ask(client, "which stairs does the route use?", **pins)
+    assert stairs["reply"] == "The route uses Stair S."
+
+
+def test_select_wording_and_names(client):
+    no_doors = _ask(client, "which rooms have no doors?")
+    assert no_doors["tool"] == "select"
+    assert no_doors["reply"] == "Every one of the 5 rooms has at least one door."
+
+    big = _ask(client, "rooms on level 1 larger than 10 m2")
+    assert big["reply"].startswith("3 of 3 rooms on Level 1 are larger than 10 m²")
+
+    narrow = _ask(client, "which doors are narrower than 90 cm?")
+    assert "narrower than 0.9 m" in narrow["reply"] and "had no width" in narrow["reply"]
+
+    halls = _ask(client, "which rooms are corridors?")
+    assert halls["tool"] == "find_spaces" and [s["name"] for s in halls["result"]["spaces"]] == ["Corridor"]
+
+    kinds = _ask(client, "what kinds of rooms are there?")
+    assert kinds["tool"] == "room_types" and "Lobby: 1" in kinds["reply"]
+
+
+def test_warm_and_cool_schedule_a_hold(client, monkeypatch):
+    from app.services import chat_llm
+
+    calls: list[int] = []
+    monkeypatch.setattr(chat_llm, "schedule", lambda _settings, keep, model_id=None: calls.append(keep))
+    assert client.post("/chat/warm").status_code == 202
+    assert client.post("/chat/cool").status_code == 202
+    assert calls == [chat_llm.HOLD_S, 0]
+
+
+def test_hold_loads_without_a_prompt_and_chat_keeps_the_same_window(settings):
+    import json
+
+    import httpx
+
+    from app.services import chat_llm
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append({"url": str(request.url), "body": json.loads(request.content)})
+        if request.url.path.endswith("/api/chat"):
+            return httpx.Response(200, json={"message": {"tool_calls": [
+                {"function": {"name": "list_storeys", "arguments": {}}}
+            ]}})
+        return httpx.Response(200, json={"done": True})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    chat_llm.hold(settings, 0, client=client)
+    chat_llm.hold(settings, chat_llm.HOLD_S, client=client)
+    call = chat_llm.pick_tool(settings, "how many storeys", client=client)
+    assert call.name == "list_storeys"
+    assert seen[0]["url"].endswith("/api/generate")
+    assert seen[0]["body"] == {"model": settings.chat_model, "keep_alive": 0, "stream": False}
+    assert seen[1]["body"]["keep_alive"] == chat_llm.HOLD_S
+    assert "prompt" not in seen[1]["body"]
+    assert "tools" not in seen[2]["body"]
+    assert seen[2]["body"]["keep_alive"] == chat_llm.HOLD_S
+    assert seen[2]["body"]["options"]["num_predict"] == chat_llm.PICK_TOKENS
+    assert len(seen[2]["body"]["messages"][0]["content"]) < 8000
+
+
+def test_schedule_applies_the_latest_hold(settings, monkeypatch):
+    import time
+
+    from app.services import chat_llm
+
+    seen: list[int] = []
+    monkeypatch.setattr(chat_llm, "hold", lambda _settings, keep, client=None: seen.append(keep))
+    chat_llm.schedule(settings, chat_llm.HOLD_S)
+    chat_llm.schedule(settings, 0)
+    deadline = time.time() + 5
+    while time.time() < deadline and (not seen or seen[-1] != 0):
+        time.sleep(0.02)
+    assert seen and seen[-1] == 0
+
+
+def test_chat_status_is_loading_until_the_tool_list_is_read(settings, monkeypatch):
+    import threading
+    import time
+
+    from app.services import chat_llm
+
+    release = threading.Event()
+    monkeypatch.setattr(chat_llm, "prime", lambda *_args, **_kwargs: release.wait(2))
+    monkeypatch.setattr(chat_llm, "hold", lambda *_args, **_kwargs: None)
+    chat_llm.schedule(settings, chat_llm.HOLD_S, "model-a")
+    assert chat_llm.chat_status()["state"] == "loading"
+    release.set()
+    deadline = time.time() + 2
+    while time.time() < deadline and chat_llm.chat_status()["state"] != "ready":
+        time.sleep(0.02)
+    ready = chat_llm.chat_status()
+    assert ready["state"] == "ready" and ready["model_id"] == "model-a" and ready["progress"] == 100
+    chat_llm.schedule(settings, chat_llm.HOLD_S, "model-a")
+    assert chat_llm.chat_status()["state"] == "ready"
+    chat_llm.schedule(settings, 0)
+    assert chat_llm.chat_status()["state"] == "idle"
+
+
+def test_a_second_warm_does_not_restart_the_bar(settings, monkeypatch):
+    import threading
+
+    from app.services import chat_llm
+
+    release = threading.Event()
+    monkeypatch.setattr(chat_llm, "prime", lambda *_args, **_kwargs: release.wait(2))
+    monkeypatch.setattr(chat_llm, "hold", lambda *_args, **_kwargs: None)
+    chat_llm.schedule(settings, 0)
+    chat_llm.schedule(settings, chat_llm.HOLD_S, "model-a")
+    started = chat_llm._status["started"]
+    chat_llm.schedule(settings, chat_llm.HOLD_S, "model-a")
+    assert chat_llm.chat_status()["state"] == "loading"
+    assert chat_llm._status["started"] == started
+    release.set()
+    chat_llm.schedule(settings, 0)
+    assert chat_llm.chat_status()["state"] == "idle"
+
+
+def test_chat_status_endpoint(client, monkeypatch):
+    from app.services import chat_llm
+
+    monkeypatch.setattr(chat_llm, "chat_status", lambda: {"state": "ready", "model_id": "m"})
+    assert client.get("/chat/status").json()["state"] == "ready"
+
+
+def test_picker_prompt_is_much_smaller_than_the_schemas():
+    import json
+
+    from app.services.chat_llm import picker_prompt
+    from app.services.chat_tools import TOOL_SCHEMAS
+
+    assert len(picker_prompt(["Level 1"])) < len(json.dumps(TOOL_SCHEMAS)) // 2
+
+
+def test_json_tool_reply_parses():
+    from app.services.chat_llm import _parse_json_call
+
+    call = _parse_json_call('{"name":"find_spaces","arguments":{"count_only":true}}')
+    assert call.name == "find_spaces" and call.arguments["count_only"] is True
+
+
+def test_model_questions(client):
+    quality = _ask(client, "which rooms have no name?")
+    assert quality["tool"] == "data_quality" and quality["reply"].startswith("None found")
+
+    diff = _ask(client, "how does the geometry graph differ from the ifc graph?")
+    assert diff["tool"] == "graph_diff"
+
+    info = _ask(client, "what schema is this file?")
+    assert info["tool"] == "model_info" and "IFC" in info["reply"]
+
+    helped = _ask(client, "what can i ask?")
+    assert helped["tool"] == "help" and "Lobby" in helped["reply"]

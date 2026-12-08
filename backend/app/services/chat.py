@@ -11,10 +11,9 @@ import re
 from app.config import Settings
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.services import chat_llm, chat_resolve
-from app.services.chat_analysis import ANALYSIS_TOOLS
 from app.services.chat_render import NO_ANSWER, render
 from app.services.chat_resolve import ToolCall
-from app.services.chat_tools import TOOL_SCHEMAS, TOOLS, ChatContext, Snapshot, run_tool
+from app.services.chat_tools import ChatContext, Snapshot, all_tools, run_tool
 
 log = logging.getLogger("uvicorn.error")
 
@@ -34,6 +33,10 @@ def answer(settings: Settings, model_id: str, req: ChatRequest, client=None) -> 
     question = _follow_up(req)
     if question != req.message.strip():
         return _reply(ctx, chat_resolve.resolve(ctx, question))
+    ruled = chat_resolve.resolve(ctx, question)
+    if chat_resolve.rule_first(ruled):
+        log.info("chat tool=%s args=%s rule q=%s", ruled.name, ruled.arguments, req.message)
+        return _reply(ctx, ruled).model_copy(update={"source": "rules"})
     call, from_model = _interpret(settings, ctx, question, client)
     if from_model:
         call = _clean(ctx, call, question)
@@ -56,15 +59,13 @@ def _interpret(settings: Settings, ctx: ChatContext, message: str, client) -> tu
         call = chat_llm.pick_tool(
             settings,
             message,
-            TOOL_SCHEMAS,
-            system=chat_llm.question_prompt(names),
+            system=chat_llm.picker_prompt(names),
             client=client,
         )
     except (chat_llm.LocalModelUnavailable, chat_llm.NonLocalModelHost) as exc:
         log.info("ollama unavailable (%s); using the word matcher", exc)
         return chat_resolve.resolve(ctx, message), False
-    known = set(TOOLS) | set(ANALYSIS_TOOLS)
-    if call.name not in known:
+    if call.name not in all_tools():
         return ToolCall(None), True
     return call, True
 
@@ -81,6 +82,12 @@ def _clean(ctx: ChatContext, call: ToolCall, question: str) -> ToolCall:
     if call.name == "connectivity" and str(args.get("target") or "") in {"", "space", str(args.get("kind") or "")}:
         args.pop("target", None)
     counting = bool(re.search(r"\b(how many|number of|count of)\b", low))
+    if chat_resolve._LIVE_ROOM.search(low) and re.search(r"\brooms?|spaces?\b", low):
+        kept = {"live_only": True, "count_only": counting}
+        named = storey or _storey_named_in(ctx, low)
+        if named:
+            kept["storey"] = named
+        return ToolCall("find_spaces", kept)
     if counting and call.name in {"find_spaces", "find_by_name", "connections"}:
         args["count_only"] = True
     if re.search(r"\bexits?\b", low) and counting:

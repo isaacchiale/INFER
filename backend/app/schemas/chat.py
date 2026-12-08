@@ -20,4 +20,5 @@ class ChatResponse(BaseModel):
     arguments: dict = Field(default_factory=dict)
     result: dict | None = None
     # ollama when that model's tool was kept. fallback when the word matcher answered.
+    # rules when a phrase rule picked an operation the model does not choose reliably.
     source: str = "fallback"

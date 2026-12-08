@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
@@ -139,27 +140,60 @@ def _resolve_storey(ctx: ChatContext, ref: str | None) -> str | None:
     return hits[0] if len(hits) == 1 else None
 
 
+ROOM_CATEGORIES = {
+    "toilet": ("toilet", "wc", "w.c", "restroom", "lavator", "washroom", "bath", "shower", "sanit"),
+    "kitchen": ("kitchen", "pantry"),
+    "office": ("office",),
+    "bedroom": ("bedroom", "bed room", "sleep"),
+    "living room": ("living", "lounge"),
+    "corridor": ("corridor", "hallway", "passage", "gang", "flur"),
+    "lobby": ("lobby", "foyer", "vestibule", "entrance", "entry", "reception"),
+    "storage": ("store", "storage", "closet", "sto"),
+    "plant room": ("plant", "mech", "elect", "riser", "shaft", "chase", "service"),
+    "meeting room": ("meeting", "conference", "board"),
+    "classroom": ("class", "lecture", "lab", "seminar"),
+    "parking": ("parking", "garage", "carlot", "car park", "bicycle"),
+    "refuse room": ("refuse", "bin", "rubbish", "waste", "recycl"),
+    "balcony": ("balcon", "terrace", "patio", "deck"),
+}
+"""Name fragments that mark a kind of room. A fragment must start a word in the room name."""
+
+
+def _in_category(name: str, category: str) -> bool:
+    low = (name or "").lower()
+    return any(re.search(rf"(?<![a-z]){re.escape(frag)}", low) for frag in ROOM_CATEGORIES.get(category, ()))
+
+
 def find_spaces(
     ctx: ChatContext,
     storey: str | None = None,
     name: str | None = None,
     full: bool = False,
     count_only: bool = False,
+    live_only: bool = False,
+    category: str | None = None,
 ) -> dict:
     storey_gid = _resolve_storey(ctx, storey)
     if storey and storey_gid is None:
         return {"found": False, "query": storey, "reason": "storey_not_found"}
+    if category and category not in ROOM_CATEGORIES:
+        return {"found": False, "query": category, "reason": "unknown kind of room"}
     low = (name or "").lower()
     rows = [
         s
         for s in ctx.entities.spaces
         if (storey_gid is None or s.storey_global_id == storey_gid)
         and (not low or low in (s.name or "").lower())
+        and (not category or _in_category(s.name, category))
     ]
+    shown = [s for s in rows if f"space:{s.global_id}" not in ctx.excluded] if live_only else rows
     return {
-        "found": True if count_only else bool(rows),
+        "found": True if count_only or category else bool(shown),
         "storey": ctx.storey_name(storey_gid) if storey_gid else None,
-        "total": len(rows),
+        "total": len(shown),
+        "among": len(rows) if live_only else None,
+        "live_only": live_only,
+        "category": category,
         "full": full,
         "count_only": count_only,
         "spaces": [
@@ -168,7 +202,7 @@ def find_spaces(
                 "name": s.name,
                 "removed": f"space:{s.global_id}" in ctx.excluded,
             }
-            for s in rows[:MAX_ROWS]
+            for s in shown[:MAX_ROWS]
         ],
     }
 
@@ -180,6 +214,7 @@ def find_by_name(
     storey: str | None = None,
     full: bool = False,
     count_only: bool = False,
+    live_only: bool = False,
 ) -> dict:
     storey_gid = _resolve_storey(ctx, storey) if storey else None
     if storey and storey_gid is None:
@@ -187,22 +222,33 @@ def find_by_name(
     low = (query or "").strip().lower()
     if not low and not kind and storey_gid is None:
         return {"found": False, "query": query}
+    serving: dict[str, set[str]] = {}
+    if storey_gid is not None and kind in (None, "stair", "lift"):
+        from app.services.chat_overview import _serving
+        serving = _serving(ctx)
+
+    def on_storey(r) -> bool:
+        return storey_gid is None or r[3] == storey_gid or storey_gid in serving.get(r[0], ())
+
     rows = [
         r
         for r in ctx._catalog()
         if (not kind or r[1] == kind)
-        and (storey_gid is None or r[3] == storey_gid)
+        and on_storey(r)
         and (not low or low in (r[2] or "").lower())
     ]
+    shown = [r for r in rows if r[0] not in ctx.excluded] if live_only else rows
     return {
-        "found": True if count_only else bool(rows),
+        "found": True if count_only else bool(shown),
         "query": query,
         "kind": kind,
         "storey": ctx.storey_name(storey_gid) if storey_gid else None,
-        "total": len(rows),
+        "total": len(shown),
+        "among": len(rows) if live_only else None,
+        "live_only": live_only,
         "full": full,
         "count_only": count_only,
-        "matches": [_match_row(ctx, nid, k, name, st) for nid, k, name, st in rows[:MAX_ROWS]],
+        "matches": [_match_row(ctx, nid, k, name, st) for nid, k, name, st in shown[:MAX_ROWS]],
     }
 
 
@@ -462,7 +508,11 @@ def route_explain(
     origin: str | None = None,
     destination: str | None = None,
     summary: str | None = None,
+    via: str | None = None,
+    avoid: str | None = None,
 ) -> dict:
+    from app.services.chat_paths import path_length
+
     o = ctx.resolve(origin)[0] if origin else ctx.snapshot.origin_node_id
     d = ctx.resolve(destination)[0] if destination else ctx.snapshot.destination_node_id
     if not o or not d:
@@ -472,16 +522,33 @@ def route_explain(
             "origin": origin or ctx.snapshot.origin_node_id,
             "destination": destination or ctx.snapshot.destination_node_id,
         }
+    stop = ctx.resolve(via)[0] if via else None
+    if via and stop is None:
+        return {"found": False, "reason": f"no single item named {via!r}", "origin": o, "destination": d}
+    skip = ctx.resolve(avoid)[0] if avoid else None
+    if avoid and skip is None:
+        return {"found": False, "reason": f"no single item named {avoid!r}", "origin": o, "destination": d}
+    blocked = list(ctx.snapshot.excluded_node_ids) + ([skip] if skip else [])
     try:
-        result = find_shortest_path(
-            ctx.graph,
-            o,
-            d,
-            blocked_node_ids=ctx.snapshot.excluded_node_ids,
-            blocked_edge_ids=ctx.snapshot.excluded_edge_ids,
-        )
+        legs = [(o, stop), (stop, d)] if stop else [(o, d)]
+        parts = [
+            find_shortest_path(ctx.graph, a, b, blocked_node_ids=blocked, blocked_edge_ids=ctx.snapshot.excluded_edge_ids)
+            for a, b in legs
+        ]
     except RoutingError as exc:
         return {"found": False, "reason": str(exc), "origin": o, "destination": d}
+    result = parts[0]
+    if len(parts) == 2:
+        tail = parts[1]
+        result = result.model_copy(
+            update={
+                "found": result.found and tail.found,
+                "node_ids": result.node_ids + tail.node_ids[1:] if result.found and tail.found else [],
+                "edge_ids": result.edge_ids + tail.edge_ids if result.found and tail.found else [],
+                "hops": result.hops + tail.hops if result.found and tail.found else 0,
+                "message": tail.message if result.found else result.message,
+            }
+        )
     by_id = {e.id: e for e in ctx.graph.edges}
     hops = []
     for a, b, eid in zip(result.node_ids, result.node_ids[1:], result.edge_ids):
@@ -508,9 +575,19 @@ def route_explain(
         "removed_edge_count": len(result.blocked_edge_ids),
         "summary": summary,
         "storeys_on_path": _storeys_on_path(ctx, result.node_ids),
+        "via": ctx.label(stop) if stop else None,
+        "avoid": ctx.label(skip) if skip else None,
+        "length_m": path_length(ctx, result.node_ids) if result.found else None,
+        "rooms_on_path": _kinds_on_path(ctx, result.node_ids, ("space",)),
+        "doors_on_path": _kinds_on_path(ctx, result.node_ids, ("door",)),
+        "stairs_on_path": _kinds_on_path(ctx, result.node_ids, ("stair", "lift")),
         "message": result.message,
         "cost_rule": "every edge weighs 1; the path has the fewest hops",
     }
+
+
+def _kinds_on_path(ctx: ChatContext, node_ids: list[str], kinds: tuple[str, ...]) -> list[str]:
+    return [_node_name(ctx, n) for n in node_ids if n in ctx.nodes and ctx.nodes[n].kind in kinds][:MAX_ROWS]
 
 
 def _storeys_on_path(ctx: ChatContext, node_ids: list[str]) -> list[str]:
@@ -695,7 +772,44 @@ def heal_explain(ctx: ChatContext, ref: str = "", other: str | None = None) -> d
     return {"found": False, "reason": "heal_explain needs a door, a stair, or two rooms", "query": ref}
 
 
-def removed_status(ctx: ChatContext) -> dict:
+def removed_status(
+    ctx: ChatContext,
+    ref: str | None = None,
+    kind: str | None = None,
+    storey: str | None = None,
+    count_only: bool = False,
+    full: bool = False,
+    asked: str = "removed",
+) -> dict:
+    if ref:
+        nid, matches = ctx.resolve(ref)
+        if nid is None:
+            return _not_found(ref, matches)
+        return {"found": True, "mode": "one", "name": _node_name(ctx, nid), "removed": nid in ctx.excluded,
+                "in_graph": nid in ctx.nodes, "asked": asked}
+    if kind or storey:
+        storey_gid = _resolve_storey(ctx, storey) if storey else None
+        if storey and storey_gid is None:
+            return {"found": False, "query": storey, "reason": "storey_not_found"}
+        if kind == "exit":
+            pool = [r["node_id"] for r in _exit_rows(ctx, storey_gid)]
+        else:
+            pool = [
+                n.id for n in ctx.graph.nodes
+                if (not kind or n.kind == kind) and (storey_gid is None or n.storey_global_id == storey_gid)
+            ]
+        gone = [n for n in pool if n in ctx.excluded]
+        return {
+            "found": True,
+            "mode": "set",
+            "kind": kind,
+            "storey": ctx.storey_name(storey_gid) if storey_gid else None,
+            "total": len(gone),
+            "among": len(pool),
+            "count_only": count_only,
+            "full": full,
+            "names": [_node_name(ctx, n) for n in sorted(gone, key=lambda n: _node_name(ctx, n))[:MAX_ROWS]],
+        }
     nodes = sorted(ctx.excluded)
     return {
         "found": True,
@@ -824,10 +938,11 @@ def ifc_count(
     storey_gid = None if space_gid else (_resolve_storey(ctx, storey) if storey else None)
     if storey and not space_gid and storey_gid is None:
         return {"found": False, "query": storey, "reason": "storey_not_found"}
+    in_schema = True
     try:
         elements = list(ifc.by_type(ifc_type))
     except RuntimeError:
-        elements = []  # class not in this file's schema (e.g. IfcFurniture in IFC2X3)
+        elements, in_schema = [], False  # class not in this file's schema (e.g. IfcFurniture in IFC2X3)
     if space_gid:
         elements = [ent for ent in elements if _ifc_space_gid(ent) == space_gid]
     elif storey_gid:
@@ -836,6 +951,9 @@ def ifc_count(
     return {
         "found": True,
         "total": len(elements),
+        "ifc_type": ifc_type,
+        "schema": ifc.schema,
+        "in_schema": in_schema,
         "label": label,
         "exists": exists,
         "storey": ctx.storey_name(storey_gid) if storey_gid else None,
@@ -906,29 +1024,45 @@ def _fn(name: str, desc: str, props: dict | None = None, required: list[str] | N
 
 
 _S = {"type": "string"}
+_NUM = {"type": "number"}
 _KIND = {"type": "string", "enum": ["space", "door", "stair", "lift", "exit", "storey"]}
 _METRIC = {
     "type": "string",
-    "enum": ["area", "width", "height", "connections", "elevation", "doors", "stairs", "count"],
+    "enum": ["area", "perimeter", "width", "height", "connections", "elevation", "doors", "stairs", "count",
+             "rooms", "exit_m", "stair_m"],
 }
 _BOOL = {"type": "boolean"}
+_IFC_CLASS = {"type": "string", "description": "IFC class such as IfcWall, IfcDoor, IfcWindow, IfcSlab, IfcColumn"}
 
 TOOL_SCHEMAS = [
     _fn("list_storeys", "List building levels with elevation and room counts."),
     _fn(
         "find_spaces",
-        "Rooms. For how many rooms, set count_only true. This is the room count, not list_storeys.",
-        {"storey": _S, "name": _S, "count_only": _BOOL, "full": _BOOL},
+        "Rooms. For how many rooms, set count_only true. For rooms that are not removed, set live_only true. "
+        "category finds kinds of room by name, such as toilet or office. This is the room count, not list_storeys.",
+        {"storey": _S, "name": _S, "count_only": _BOOL, "full": _BOOL, "live_only": _BOOL,
+         "category": {"type": "string", "enum": sorted(ROOM_CATEGORIES)}},
     ),
     _fn(
         "find_by_name",
-        "Doors, stairs, or lifts. For how many doors, kind door and count_only true. Not rank.",
-        {"query": _S, "kind": {"type": "string", "enum": ["space", "door", "stair", "lift", "storey"]}, "storey": _S, "count_only": _BOOL, "full": _BOOL},
+        "Doors, stairs, or lifts. For how many doors, kind door and count_only true. live_only leaves out removed ones. Not rank.",
+        {"query": _S, "kind": {"type": "string", "enum": ["space", "door", "stair", "lift", "storey"]}, "storey": _S,
+         "count_only": _BOOL, "full": _BOOL, "live_only": _BOOL},
     ),
     _fn("element", "Details and links of one room, door, stair or lift by name or id.", {"ref": _S}, ["ref"]),
-    _fn("route_explain", "Explain the shortest path and why. Omit origin/destination to use the route on screen.", {"origin": _S, "destination": _S}),
+    _fn(
+        "route_explain",
+        "Explain the shortest path and why. Omit origin/destination to use the route on screen. "
+        "via passes through an item; avoid keeps out of one. summary is storeys, rooms, doors, stairs, or length.",
+        {"origin": _S, "destination": _S, "via": _S, "avoid": _S,
+         "summary": {"type": "string", "enum": ["storeys", "rooms", "doors", "stairs", "length"]}},
+    ),
     _fn("heal_explain", "Why a door or stair got its room links, or how two rooms are linked (pass other).", {"ref": _S, "other": _S}, ["ref"]),
-    _fn("removed_status", "What rooms/links are removed (excluded) right now."),
+    _fn(
+        "removed_status",
+        "What is removed (excluded) right now. ref asks about one item; kind and storey narrow the set.",
+        {"ref": _S, "kind": _KIND, "storey": _S, "count_only": _BOOL},
+    ),
     _fn(
         "graph_summary",
         "Counts of nodes and links in the whole graph. Use only when the question asks how many nodes, links, doors, stairs, or edges the graph contains.",
@@ -957,15 +1091,15 @@ TOOL_SCHEMAS = [
     ),
     _fn(
         "what_if_removed",
-        "Which rooms would be cut off if one named item were removed.",
-        {"ref": _S, "kind": _KIND, "storey": _S},
+        "Which rooms would be cut off if named items were removed. target exit or stair asks which rooms lose that instead.",
+        {"ref": _S, "refs": {"type": "array", "items": _S}, "kind": _KIND, "storey": _S, "target": _KIND},
         ["ref"],
     ),
     _fn("nearest", "The nearest stair, exit, or door by hop count.", {"ref": _S, "target": _KIND}, ["ref", "target"]),
     _fn(
         "ifc_count",
-        "How many windows or furnishing elements the IFC file contains.",
-        {"ifc_type": {"type": "string", "enum": ["IfcWindow", "IfcFurnishingElement"]}, "label": _S, "exists": _BOOL},
+        "How many elements of one IFC class (walls, windows, columns, slabs, furniture, ...) the file contains.",
+        {"ifc_type": _IFC_CLASS, "label": _S, "exists": _BOOL, "storey": _S, "space": _S},
         ["ifc_type"],
     ),
     _fn(
@@ -974,14 +1108,46 @@ TOOL_SCHEMAS = [
         {"section": {"type": "string", "enum": ["exit", "door_heal", "space_heal", "ifc_door"]}, "storey": _S, "count_only": _BOOL},
         ["section"],
     ),
+    _fn("building_summary", "Overview of the whole building: storeys, rooms, doors, exits, stairs, lifts, area."),
+    _fn("storey_summary", "Overview of one storey.", {"storey": _S}, ["storey"]),
+    _fn("breakdown", "One row per storey: rooms, doors, exits, stairs, lifts, area.", {"kind": _S}),
+    _fn("measure", "Size of one item: area, perimeter, width, height, elevation.", {"ref": _S, "metric": _S}, ["ref"]),
+    _fn("locate", "Where one item is: its storey and the rooms next to it.", {"ref": _S}, ["ref"]),
+    _fn("neighbors", "Rooms next to a room, or the rooms a door or stair joins.", {"ref": _S, "count_only": _BOOL}, ["ref"]),
+    _fn("distance", "Walking distance in metres between two items.", {"ref": _S, "other": _S}),
+    _fn("within", "Items within some metres, or rooms within some steps, of one item.",
+        {"ref": _S, "metres": _NUM, "steps": {"type": "integer"}, "kind": _KIND}, ["ref"]),
+    _fn("vertical_links", "Which storeys a stair or lift serves, or which stairs join two storeys.",
+        {"ref": _S, "storey": _S, "other": _S, "kind": {"type": "string", "enum": ["stair", "lift"]}}),
+    _fn("step_free", "Reach without stairs (lifts and doors only).", {"ref": _S, "other": _S, "storey": _S}),
+    _fn("critical_points", "Doors, stairs, or rooms whose removal alone would cut rooms off.", {"kind": _KIND, "storey": _S}),
+    _fn("evacuation_load", "Busiest exits, doors, or stairs if every room walks to its nearest exit.",
+        {"target": _KIND, "kind": _KIND}),
+    _fn("alternative_route", "A second route, and the items every route must pass.", {"origin": _S, "destination": _S}),
+    _fn("room_types", "Kinds of rooms, grouped by name.", {"storey": _S}),
+    _fn("data_quality", "Gaps and problems in the model data."),
+    _fn("graph_diff", "Compare the IFC graph with the geometry graph."),
+    _fn("model_info", "File name, size, IFC schema, project name, authoring software, units."),
+    _fn("ifc_classes", "How many elements of each IFC class the file holds."),
+    _fn("ifc_types", "Types of one IFC class, such as door types.", {"ifc_type": _IFC_CLASS}, ["ifc_type"]),
+    _fn("ifc_materials", "Materials of one element, or of a class, or of the whole file.", {"ref": _S, "ifc_type": _IFC_CLASS}),
+    _fn("ifc_filter", "Elements of one IFC class with a property, such as external walls or load-bearing walls.",
+        {"ifc_type": _IFC_CLASS, "prop": _S, "value": _S, "count_only": _BOOL}, ["ifc_type", "prop"]),
+    _fn("help", "What the chat can answer."),
     _fn("none", "Nothing in the building data answers this."),
 ]
 
 
-def run_tool(ctx: ChatContext, name: str | None, args: dict) -> dict | None:
+def all_tools() -> dict:
     from app.services.chat_analysis import ANALYSIS_TOOLS
+    from app.services.chat_overview import OVERVIEW_TOOLS
+    from app.services.chat_paths import PATH_TOOLS
 
-    fn = TOOLS.get(name or "") or ANALYSIS_TOOLS.get(name or "")
+    return {**TOOLS, **ANALYSIS_TOOLS, **PATH_TOOLS, **OVERVIEW_TOOLS}
+
+
+def run_tool(ctx: ChatContext, name: str | None, args: dict) -> dict | None:
+    fn = all_tools().get(name or "")
     if fn is None:
         return None
     import inspect

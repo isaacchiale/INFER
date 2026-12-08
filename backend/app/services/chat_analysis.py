@@ -25,13 +25,23 @@ WALK_KINDS = frozenset({"space_door", "vertical"})
 ALL_KINDS = frozenset({"space_door", "vertical", "space_space"})
 
 METRICS_BY_KIND = {
-    "space": ("area", "connections"),
+    "space": ("area", "perimeter", "connections"),
     "door": ("width", "height", "connections"),
     "exit": ("width", "height", "connections"),
     "stair": ("connections",),
     "lift": ("connections",),
-    "storey": ("elevation",),
+    "storey": ("elevation", "rooms", "doors", "area", "height"),
 }
+WALK_METRICS = {"exit_m": "exit", "stair_m": "stair", "lift_m": "lift"}
+"""Walking metres from a room to its nearest live exit, stair, or lift."""
+
+
+def _no_values(metric: str) -> str:
+    if metric in WALK_METRICS:
+        return f"there are no live {WALK_METRICS[metric]}s in the graph to walk to"
+    if metric == "height":
+        return "the data has no height for these items"
+    return f"no {metric} values for these items"
 
 
 def _storey_filter(ctx: ChatContext, storey: str | None) -> tuple[str | None, dict | None]:
@@ -193,20 +203,62 @@ def _neighbor_count(ctx: ChatContext, nid: str, kind: str) -> int:
 
 
 def _storey_counts(ctx: ChatContext, member: str) -> list[tuple[str, float]]:
+    """Live items of one kind per storey. A stair or lift counts on every storey it reaches."""
+    serving = None
+    if member in ("stair", "lift"):
+        from app.services.chat_overview import _serving
+
+        serving = _serving(ctx)
     rows = []
     for storey in ctx.entities.storeys:
-        live, _removed = _members(ctx, member, storey.global_id)
-        rows.append((f"storey:{storey.global_id}", float(len(live))))
+        if serving is not None:
+            count = sum(
+                1 for n, reached in serving.items()
+                if storey.global_id in reached and ctx.nodes[n].kind == member and n not in ctx.excluded
+            )
+        else:
+            count = len(_members(ctx, member, storey.global_id)[0])
+        rows.append((f"storey:{storey.global_id}", float(count)))
     return rows
+
+
+def _storey_metric(ctx: ChatContext, gid: str, metric: str) -> float | None:
+    storey = next((s for s in ctx.entities.storeys if s.global_id == gid), None)
+    if storey is None:
+        return None
+    if metric == "elevation":
+        return storey.elevation
+    if metric == "rooms":
+        return float(len(_members(ctx, "space", gid)[0]))
+    if metric == "doors":
+        return float(len(_members(ctx, "door", gid)[0]))
+    if metric == "exits":
+        return float(len(_members(ctx, "exit", gid)[0]))
+    if metric == "area":
+        areas = _space_areas(ctx)
+        values = [areas[ctx.nodes[n].global_id] for n in _members(ctx, "space", gid)[0] if ctx.nodes[n].global_id in areas]
+        return round(sum(values), 2) if values else None
+    if metric == "height":
+        from app.services.chat_overview import _height_to_next
+        return _height_to_next(ctx, gid)
+    return None
+
+
+def _perimeter(ctx: ChatContext, gid: str) -> float | None:
+    by_gid = ctx.__dict__.get("_space_fp")
+    if by_gid is None:
+        by_gid = {s.global_id: s for s in (ctx.footprints.spaces if ctx.footprints else [])}
+        ctx.__dict__["_space_fp"] = by_gid
+    space = by_gid.get(gid)
+    if space is None or len(space.polygon) < 3 or space.incomplete:
+        return None
+    ring = space.polygon
+    return round(sum(math.hypot(b.x - a.x, b.y - a.y) for a, b in zip(ring, ring[1:] + ring[:1])), 2)
 
 
 def _metric(ctx: ChatContext, nid: str, metric: str, adj: dict[str, set[str]]) -> float | None:
     if nid.startswith("storey:"):
-        if metric != "elevation":
-            return None
-        gid = nid.split(":", 1)[1]
-        storey = next((s for s in ctx.entities.storeys if s.global_id == gid), None)
-        return storey.elevation if storey else None
+        return _storey_metric(ctx, nid.split(":", 1)[1], metric)
     node = ctx.nodes.get(nid)
     if node is None:
         return None
@@ -218,8 +270,15 @@ def _metric(ctx: ChatContext, nid: str, metric: str, adj: dict[str, set[str]]) -
         return _neighbor_count(ctx, nid, "stair")
     if metric == "area":
         return _space_areas(ctx).get(node.global_id) if node.kind == "space" else None
+    if metric == "perimeter":
+        return _perimeter(ctx, node.global_id) if node.kind == "space" else None
     if metric in ("width", "height"):
         return _door_size(ctx, node.global_id, metric) if node.kind == "door" else None
+    if metric in WALK_METRICS:
+        from app.services.chat_paths import walk_to_nearest
+
+        value = walk_to_nearest(ctx, WALK_METRICS[metric]).get(nid)
+        return round(value, 1) if value is not None else None
     return None
 
 
@@ -251,7 +310,7 @@ def rank(
         ids, removed = _members(ctx, kind, storey_gid)
         scored = _scored(ctx, ids, metric)
     if not scored:
-        return {"found": False, "query": f"{metric} of {kind}", "reason": f"no {metric} values for these items"}
+        return {"found": False, "query": f"{metric} of {kind}", "reason": _no_values(metric)}
     scored.sort(key=lambda r: r[1], reverse=direction == "max")
     place_n = int(place) if place else 0
     if place_n:
@@ -301,7 +360,7 @@ def aggregate(
     ids, removed = _members(ctx, kind, storey_gid)
     values = [v for _nid, v in _scored(ctx, ids, metric)]
     if not values:
-        return {"found": False, "query": f"{metric} of {kind}", "reason": f"no {metric} values for these items"}
+        return {"found": False, "query": f"{metric} of {kind}", "reason": _no_values(metric)}
     return {
         "found": True,
         "op": op,
@@ -352,10 +411,35 @@ def connectivity(
     other: str | None = None,
     target: str | None = None,
     full: bool = False,
+    list_group: bool = False,
 ) -> dict:
     walk = _adjacency(ctx, WALK_KINDS)
     healed = _adjacency(ctx, ALL_KINDS)
     heal_comp = _components(healed)
+
+    if ref and not other:
+        a, matches = ctx.resolve(ref)
+        if a is None:
+            return {"found": False, "query": ref, "matches": matches}
+        rooms, _ = _members(ctx, "space", None)
+        groups = _groups(rooms, heal_comp)
+        main = set(groups[0]) if groups else set()
+        mine = [n for n in rooms if a not in ctx.excluded and heal_comp.get(n) == heal_comp.get(a) and n != a]
+        raw = [e for e in ctx.graph.edges if a in (e.source, e.target) and e.kind in ALL_KINDS]
+        return {
+            "found": True,
+            "mode": "one",
+            "a": _name(ctx, a),
+            "removed": a in ctx.excluded,
+            "in_main": bool(main) and a not in ctx.excluded and heal_comp.get(a) == heal_comp.get(groups[0][0]),
+            "main_size": len(main),
+            "group_size": len(mine) + 1,
+            "group": [_name(ctx, n) for n in mine[:MAX_ROWS]],
+            "link_count": len(raw),
+            "live_links": len(healed.get(a, ())),
+            "list_group": list_group,
+            "full": full,
+        }
 
     if ref and other:
         a, _ = ctx.resolve(ref)
@@ -425,39 +509,54 @@ def connectivity(
 def what_if_removed(
     ctx: ChatContext,
     ref: str = "",
+    refs: list[str] | None = None,
     kind: str = "space",
     storey: str | None = None,
+    target: str | None = None,
     full: bool = False,
 ) -> dict:
-    nid, matches = ctx.resolve(ref)
-    if nid is None:
-        return {"found": False, "query": ref, "matches": matches}
+    gone: list[str] = []
+    for item in ([ref] if ref else []) + list(refs or []):
+        nid, matches = ctx.resolve(item)
+        if nid is None:
+            return {"found": False, "query": item, "matches": matches}
+        if nid not in gone:
+            gone.append(nid)
+    if not gone:
+        return {"found": False, "query": ref, "reason": "name what to remove"}
     storey_gid, missing = _storey_filter(ctx, storey)
     if missing:
         return missing
+    drop = frozenset(gone)
     ids, _removed = _members(ctx, kind, storey_gid)
-    ids = [i for i in ids if i != nid]
-    before = _components(_adjacency(ctx, WALK_KINDS))
-    after_adj = _adjacency(ctx, WALK_KINDS, frozenset({nid}))
-    after = _components(after_adj)
+    ids = [i for i in ids if i not in drop]
+    before = _components(_adjacency(ctx, ALL_KINDS))
+    after = _components(_adjacency(ctx, ALL_KINDS, drop))
     groups_before = _groups(ids, before)
     groups_after = _groups(ids, after)
-    newly_cut: list[str] = []
-    for group in groups_before:
-        parts = _groups(group, after)
-        newly_cut += [n for part in parts[1:] for n in part]
-    return {
+    out = {
         "found": True,
-        "removed": _name(ctx, nid),
-        "already_removed": nid in ctx.excluded,
+        "removed": _name(ctx, gone[0]),
+        "removed_all": [_name(ctx, n) for n in gone],
+        "already_removed": all(n in ctx.excluded for n in gone),
         "kind": kind,
         "storey": ctx.storey_name(storey_gid) if storey_gid else None,
         "pieces_before": len(groups_before),
         "pieces_after": len(groups_after),
-        "newly_cut": [_name(ctx, n) for n in newly_cut[:MAX_ROWS]],
-        "newly_cut_count": len(newly_cut),
+        "target": target,
         "full": full,
     }
+    if target:
+        goals, _ = _members(ctx, target, None)
+        reach_before = {before[g] for g in goals if g in before}
+        reach_after = {after[g] for g in goals if g not in drop and g in after}
+        lost = [n for n in ids if before.get(n) in reach_before and after.get(n) not in reach_after]
+        return {**out, "newly_cut": [_name(ctx, n) for n in lost[:MAX_ROWS]], "newly_cut_count": len(lost)}
+    newly_cut: list[str] = []
+    for group in groups_before:
+        parts = _groups(group, after)
+        newly_cut += [n for part in parts[1:] for n in part]
+    return {**out, "newly_cut": [_name(ctx, n) for n in newly_cut[:MAX_ROWS]], "newly_cut_count": len(newly_cut)}
 
 
 def nearest(ctx: ChatContext, ref: str = "", target: str = "stair", full: bool = False) -> dict:

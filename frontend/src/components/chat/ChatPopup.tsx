@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import { ChevronDown, GripHorizontal, MessageSquare, Send } from "lucide-react";
-import { askModelChat, type ChatRequest } from "@/api/models";
+import { askModelChat, getChatModelStatus, type ChatModelStatus, type ChatRequest } from "@/api/models";
+import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 import { useModelData } from "@/state/infer-store";
 
@@ -54,6 +55,8 @@ export function ChatPopup() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [chatState, setChatState] = useState<ChatModelStatus>("idle");
+  const [chatProgress, setChatProgress] = useState(0);
   const drag = useRef<{ dx: number; dy: number; moved: boolean } | null>(null);
   const openedFrom = useRef<{ x: number; y: number } | null>(null);
   const movedWhileOpen = useRef(false);
@@ -64,6 +67,29 @@ export function ChatPopup() {
     width: Math.min(PANEL_W, Math.max(160, viewport.w - MARGIN * 2)),
     height: Math.min(PANEL_H, Math.max(160, viewport.h - MARGIN * 2)),
   };
+
+  useEffect(() => {
+    if (!backendModelId) {
+      setChatState("idle");
+      setChatProgress(0);
+      return;
+    }
+    let stopped = false;
+    const tick = () => {
+      void getChatModelStatus().then((status) => {
+        if (!stopped) {
+          setChatState(status.state);
+          setChatProgress(status.progress);
+        }
+      });
+    };
+    tick();
+    const timer = window.setInterval(tick, 400);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [backendModelId]);
 
   useEffect(() => {
     const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
@@ -198,7 +224,28 @@ export function ChatPopup() {
         onPointerUp={endDrag}
       >
         <GripHorizontal className="size-4 text-muted-foreground" />
-        <span className="flex-1">Building data chat</span>
+        <span className="min-w-0 flex-1 truncate">Building data chat</span>
+        {backendModelId && chatState === "ready" && (
+          <span
+            className="size-2.5 shrink-0 rounded-full bg-green-500"
+            title="Chatbot is online"
+            aria-label="Chatbot is online"
+          />
+        )}
+        {backendModelId && chatState === "offline" && (
+          <span
+            className="size-2.5 shrink-0 rounded-full bg-muted-foreground/40"
+            title="Chatbot is offline"
+            aria-label="Chatbot is offline"
+          />
+        )}
+        {backendModelId && chatState !== "ready" && chatState !== "offline" && (
+          <Progress
+            value={chatProgress}
+            className="h-1.5 w-24 shrink-0"
+            aria-label="Loading chatbot"
+          />
+        )}
         <button
           type="button"
           className="rounded p-1 hover:bg-muted"
