@@ -46,3 +46,9 @@ _fe_assets_backup/
 .cursor/*
 !.cursor/rules/
 !.cursor/rules/**
+
+# Internship notes and the design diary stay on this machine.
+# The handover is the document that ships.
+/docs/*
+!/docs/INFER-handover.docx
+/openspec/
