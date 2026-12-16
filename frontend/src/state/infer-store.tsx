@@ -156,7 +156,7 @@ interface ModelDataState {
    */
   viewerFocusRequest: { point: Point2D; storeyId: string } | null;
   setViewerFocusRequest: (request: { point: Point2D; storeyId: string } | null) => void;
-  /** Swap graph variant (IFC / geometry / topologic) without clearing entities/footprints. */
+  /** Swap graph variant (IFC / geometry) without clearing entities/footprints. */
   setConnectivityGraphOnly: (graph: ConnectivityGraph) => void;
   /** Graph node ids temporarily removed from the live network (right-click toggle). */
   excludedNodeIds: ReadonlySet<string>;

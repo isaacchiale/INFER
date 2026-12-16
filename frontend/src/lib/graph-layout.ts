@@ -28,11 +28,7 @@ export function healKindForEdge(
   }
   if (!inferred) return undefined;
   if (method === "geom_stair_space" || kind === "vertical") return "stair";
-  if (
-    method === "geom_opening_space" ||
-    method === "topologicpy_adjacency" ||
-    kind === "space_space"
-  ) {
+  if (method === "geom_opening_space" || kind === "space_space") {
     return "space";
   }
   // Fallback: other inferred methods (legacy) → space channel.

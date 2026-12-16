@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.schemas.footprints import Point2D
 
-GraphVariant = Literal["ifc", "geometry", "topologic"]
+GraphVariant = Literal["ifc", "geometry"]
 
 EdgeMethod = Literal[
     "ifc_rel_space_boundary",
@@ -14,7 +14,6 @@ EdgeMethod = Literal[
     "geom_door_space",
     "geom_stair_space",
     "geom_opening_space",
-    "topologicpy_adjacency",
     "indoorgml_transition",
 ]
 

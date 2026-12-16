@@ -1,6 +1,6 @@
 export type GraphNodeKind = "space" | "door" | "stair" | "lift";
 export type GraphEdgeKind = "space_door" | "vertical" | "space_space";
-export type GraphVariant = "ifc" | "geometry" | "topologic";
+export type GraphVariant = "ifc" | "geometry";
 
 export interface GraphNode {
   id: string;
@@ -31,8 +31,7 @@ export interface GraphEdge {
     | "vertical_storey_link"
     | "geom_door_space"
     | "geom_stair_space"
-    | "geom_opening_space"
-    | "topologicpy_adjacency";
+    | "geom_opening_space";
   bidirectional?: boolean;
   /** True when not authored via IfcRelSpaceBoundary — heal colours in the viewer. */
   inferred?: boolean;

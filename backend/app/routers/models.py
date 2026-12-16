@@ -11,7 +11,6 @@ from app.services import extract as extract_service
 from app.services import footprints as footprints_service
 from app.services import graph as graph_service
 from app.services import graph_geometry
-from app.services import graph_topologic
 from app.services import indoorgml as indoorgml_service
 from app.services import storage
 
@@ -25,7 +24,6 @@ router = APIRouter(prefix="/models", tags=["models"])
 _VARIANT_DETAIL = {
     "ifc": "Graph not found. Run POST /models/{id}/graph?variant=ifc first.",
     "geometry": "Geometry graph not found. Run POST /models/{id}/graph?variant=geometry first.",
-    "topologic": "Topologic graph not found. Run POST /models/{id}/graph?variant=topologic first.",
 }
 
 
@@ -292,15 +290,9 @@ def build_graph(
             )
             return graph
 
-        # topologic
-        try:
-            graph = graph_topologic.build_topologic_graph(
-                model_id, str(path), ifc_graph
-            )
-        except graph_topologic.TopologicUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        storage.save_graph(settings, graph, "topologic")
-        return graph
+        raise HTTPException(
+            status_code=400, detail=f"Unknown graph variant: {variant}"
+        )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001

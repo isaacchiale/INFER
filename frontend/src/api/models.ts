@@ -156,7 +156,7 @@ export async function getModelEntities(modelId: string): Promise<EntitiesExtract
 
 export async function buildModelGraph(
   modelId: string,
-  variant: "ifc" | "geometry" | "topologic" = "ifc",
+  variant: "ifc" | "geometry" = "ifc",
   opts?: { onWait?: (elapsedMs: number) => void },
 ): Promise<ConnectivityGraph> {
   const q = new URLSearchParams({ variant, background: "true" });
@@ -217,7 +217,7 @@ export function cancelLiveReheal(modelId: string, clientGen: number): void {
 
 export async function getModelGraph(
   modelId: string,
-  variant: "ifc" | "geometry" | "topologic" = "ifc",
+  variant: "ifc" | "geometry" = "ifc",
   signal?: AbortSignal,
 ): Promise<ConnectivityGraph> {
   const q = new URLSearchParams({ variant });
@@ -233,7 +233,7 @@ export async function computeModelRoute(
     destination_node_id: string;
     blocked_node_ids?: string[];
     blocked_edge_ids?: string[];
-    graph_variant?: "ifc" | "geometry" | "topologic";
+    graph_variant?: "ifc" | "geometry";
     graph?: ConnectivityGraph;
   },
 ): Promise<RouteResult> {
@@ -250,7 +250,7 @@ export type ChatRequest = {
   message: string;
   /** Previous question, sent only for a bare "list them all" / "show all". */
   prior_message?: string | null;
-  graph_variant: "ifc" | "geometry" | "topologic";
+  graph_variant: "ifc" | "geometry";
   excluded_node_ids: string[];
   excluded_edge_ids: string[];
   origin_node_id: string | null;

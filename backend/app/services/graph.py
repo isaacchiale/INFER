@@ -137,7 +137,7 @@ def build_connectivity_graph(model_id: str, ifc_file_path: str) -> ConnectivityG
 
     # Strict IFC layer only: space ↔ portal via IfcRelSpaceBoundary.
     # No name-chain room adjacency and no stair/lift star topology.
-    # Geometry fallbacks (e.g. topologicpy) belong in a later layer.
+    # Geometry healing belongs in graph_geometry, not in this builder.
     for rel in ifc.by_type("IfcRelSpaceBoundary"):
         space = getattr(rel, "RelatingSpace", None)
         element = getattr(rel, "RelatedBuildingElement", None)

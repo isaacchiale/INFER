@@ -18,12 +18,6 @@ from app.services.graph_geometry import (
     geometry_stamp_matches,
     reheal_geometry_graph,
 )
-from app.services.graph_topologic import (
-    TopologicUnavailableError,
-    build_topologic_graph,
-    merge_topologic_edges,
-    topologic_available,
-)
 
 
 def _box_space(gid: str, storey: str, x0: float, y0: float, x1: float, y1: float) -> SpaceFootprint:
@@ -929,43 +923,6 @@ def test_stair_ratio_tiebreak_prefers_closer_to_100_percent():
         if e.method == "geom_stair_space"
     }
     assert stair_spaces == {"space:D"}
-
-def test_topologic_unavailable_without_package():
-    if topologic_available():
-        return
-    ifc = ConnectivityGraph(model_id="m", nodes=[], edges=[])
-    try:
-        build_topologic_graph("m", "/tmp/x.ifc", ifc)
-        raise AssertionError("expected TopologicUnavailableError")
-    except TopologicUnavailableError as exc:
-        assert "TopologicPy" in str(exc)
-
-
-def test_merge_topologic_edges_marks_inferred():
-    ifc = ConnectivityGraph(
-        model_id="m",
-        nodes=[
-            GraphNode(id="space:A", kind="space", global_id="A"),
-            GraphNode(id="space:B", kind="space", global_id="B"),
-            GraphNode(id="door:x", kind="door", global_id="x"),
-        ],
-        edges=[
-            GraphEdge(
-                id="e0",
-                kind="space_door",
-                source="space:A",
-                target="door:x",
-                method="ifc_rel_space_boundary",
-                inferred=False,
-            )
-        ],
-    )
-    out = merge_topologic_edges(ifc, [("A", "B")])
-    assert out.variant == "topologic"
-    inferred = [e for e in out.edges if e.inferred]
-    assert len(inferred) == 1
-    assert inferred[0].method == "topologicpy_adjacency"
-    assert inferred[0].kind == "space_space"
 
 
 def test_nested_parent_flagged_when_space_contains_children():

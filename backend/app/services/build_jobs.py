@@ -17,7 +17,6 @@ from app.services import extract as extract_service
 from app.services import footprints as footprints_service
 from app.services import graph as graph_service
 from app.services import graph_geometry
-from app.services import graph_topologic
 from app.services import indoorgml as indoorgml_service
 from app.services import storage
 
@@ -180,15 +179,7 @@ def start_graph_build(
                     settings, model_id, graph_geometry.GEOMETRY_HEAL_REVISION, []
                 )
             else:
-                try:
-                    ifc_graph = storage.read_graph(settings, model_id, "ifc")
-                except storage.ModelNotFoundError:
-                    ifc_graph = graph_service.build_connectivity_graph(model_id, str(path))
-                    storage.save_graph(settings, ifc_graph, "ifc")
-                graph = graph_topologic.build_topologic_graph(
-                    model_id, str(path), ifc_graph
-                )
-                storage.save_graph(settings, graph, "topologic")
+                raise ValueError(f"Unknown graph variant: {variant}")
             _set(key, "done")
             logger.info("background graph (%s) done for %s", variant, model_id)
         except Exception as exc:  # noqa: BLE001
