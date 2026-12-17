@@ -787,7 +787,10 @@ def test_door_operation_type_extracted_when_set(tmp_path):
 
 
 def test_storey_elevation_millimetres_converted_to_metres(tmp_path):
-    """IfcBuildingStorey.Elevation in mm must become metres in footprints."""
+    """A millimetre file's storey height is the placement Z, converted to metres.
+
+    Elevation is not the source. A placement at 3 m wins over Elevation 0.
+    """
     ifc_path = tmp_path / "mm_units.ifc"
     f = ifcopenshell.file(schema="IFC4")
     project = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcProject", name="T")
@@ -799,11 +802,18 @@ def test_storey_elevation_millimetres_converted_to_metres(tmp_path):
     storey = ifcopenshell.api.run(
         "root.create_entity", f, ifc_class="IfcBuildingStorey", name="L1"
     )
-    storey.Elevation = 3000.0
+    storey.Elevation = 0.0
     ifcopenshell.api.run("aggregate.assign_object", f, relating_object=project, products=[site])
     ifcopenshell.api.run("aggregate.assign_object", f, relating_object=site, products=[building])
     ifcopenshell.api.run(
         "aggregate.assign_object", f, relating_object=building, products=[storey]
+    )
+    ifcopenshell.api.run(
+        "geometry.edit_object_placement",
+        f,
+        product=storey,
+        matrix=[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 3], [0, 0, 0, 1]],
+        is_si=True,
     )
     f.write(str(ifc_path))
 

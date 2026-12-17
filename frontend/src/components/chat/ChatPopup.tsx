@@ -9,7 +9,7 @@ type Message = {
   role: "user" | "bot" | "error";
   text: string;
   tool?: string | null;
-  source?: "ollama" | "fallback" | null;
+  source?: "ollama" | "fallback" | "rules" | null;
 };
 
 /** Keep in step with `_EXPAND` in backend/app/services/chat.py. */

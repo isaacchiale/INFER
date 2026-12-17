@@ -11,6 +11,11 @@ router = APIRouter(tags=["chat"])
 
 class _Warm(BaseModel):
     model_id: str | None = None
+    tab_id: str | None = None
+
+
+class _Cool(BaseModel):
+    tab_id: str | None = None
 
 
 @router.get("/chat/status")
@@ -22,13 +27,17 @@ def chat_status() -> dict[str, str | int | float | None]:
 @router.post("/chat/warm", status_code=202)
 def warm_chat(body: _Warm | None = None) -> dict[str, str]:
     """Load the local chat model and read the short tool list for this building."""
+    if body and body.tab_id:
+        chat_llm.note_tab(body.tab_id)
     chat_llm.schedule(get_settings(), chat_llm.HOLD_S, body.model_id if body else None)
     return {"status": "warming"}
 
 
 @router.post("/chat/cool", status_code=202)
-def cool_chat() -> dict[str, str]:
-    """Unload the local chat model once no building is open."""
+def cool_chat(body: _Cool | None = None) -> dict[str, str]:
+    """Drop this tab. Unload only when no other tab still has a building open."""
+    if body and body.tab_id and not chat_llm.release_tab(body.tab_id):
+        return {"status": "held"}
     chat_llm.schedule(get_settings(), 0)
     return {"status": "cooling"}
 

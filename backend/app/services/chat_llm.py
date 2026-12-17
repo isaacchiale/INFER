@@ -20,9 +20,14 @@ log = logging.getLogger("uvicorn.error")
 # this hold; 0 unloads. A chat request uses the same window so it does not
 # shrink the hold back to five minutes.
 HOLD_S = 180
+# A tab pings warm every 60 seconds. One missed hold means that tab is gone,
+# so a crashed tab cannot keep the model loaded after the last real tab closes.
+TAB_STALE_S = HOLD_S
 # A tool call is a short JSON object. Capping the reply stops a rambling
 # answer from running on until the 3 minute client timeout.
 PICK_TOKENS = 80
+_tabs_lock = threading.Lock()
+_tabs: dict[str, float] = {}
 
 _hold_lock = threading.Lock()
 _hold_event = threading.Event()
@@ -249,6 +254,32 @@ def _enqueue(settings: Settings, keep_alive: int, model_id: str | None) -> None:
             _hold_started = True
             threading.Thread(target=_apply_hold, name="ollama-hold", daemon=True).start()
     _hold_event.set()
+
+
+def _drop_stale_tabs(now: float) -> None:
+    stale = [tab for tab, seen in _tabs.items() if now - seen > TAB_STALE_S]
+    for tab in stale:
+        del _tabs[tab]
+
+
+def note_tab(tab_id: str) -> None:
+    """Remember that this browser tab still has a building open."""
+    if not tab_id:
+        return
+    now = time.monotonic()
+    with _tabs_lock:
+        _drop_stale_tabs(now)
+        _tabs[tab_id] = now
+
+
+def release_tab(tab_id: str) -> bool:
+    """Drop this tab. True when no live tab still needs the model."""
+    now = time.monotonic()
+    with _tabs_lock:
+        _drop_stale_tabs(now)
+        if tab_id:
+            _tabs.pop(tab_id, None)
+        return not _tabs
 
 
 def schedule(settings: Settings, keep_alive: int, model_id: str | None = None) -> None:

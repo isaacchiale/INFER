@@ -262,7 +262,7 @@ export type ChatResponse = {
   tool: string | null;
   arguments: Record<string, unknown>;
   result: Record<string, unknown> | null;
-  source: "ollama" | "fallback";
+  source: "ollama" | "fallback" | "rules";
 };
 
 export type ChatModelStatus = "idle" | "loading" | "ready" | "offline";
@@ -282,20 +282,35 @@ export async function getChatModelStatus(): Promise<{ state: ChatModelStatus; pr
   }
 }
 
+/** One id per page load. A second tab runs its own copy, so closing this page does not drop that tab. */
+const chatTabId =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
 /** Load the local chat model and read the tool list for this building. */
 export function warmChatModel(modelId: string): void {
   void fetch(`${apiBase}/chat/warm`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model_id: modelId }),
+    body: JSON.stringify({ model_id: modelId, tab_id: chatTabId }),
   }).catch(() => {});
 }
 
-/** Unload it. sendBeacon still leaves during a refresh or a closed tab. */
+/** Tell the API this tab is gone. The model unloads when no other tab still holds it. */
 export function coolChatModel(): void {
   const url = `${apiBase}/chat/cool`;
-  if (typeof navigator !== "undefined" && navigator.sendBeacon?.(url)) return;
-  void fetch(url, { method: "POST", keepalive: true }).catch(() => {});
+  const payload = JSON.stringify({ tab_id: chatTabId });
+  if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+    const blob = new Blob([payload], { type: "application/json" });
+    if (navigator.sendBeacon(url, blob)) return;
+  }
+  void fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: payload,
+    keepalive: true,
+  }).catch(() => {});
 }
 
 export async function askModelChat(modelId: string, body: ChatRequest): Promise<ChatResponse> {

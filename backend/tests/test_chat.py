@@ -690,6 +690,40 @@ def test_warm_and_cool_schedule_a_hold(client, monkeypatch):
     assert calls == [chat_llm.HOLD_S, 0]
 
 
+def test_cool_keeps_the_model_while_another_tab_is_open(client, monkeypatch):
+    from app.services import chat_llm
+
+    chat_llm._tabs.clear()
+    calls: list[int] = []
+    monkeypatch.setattr(chat_llm, "schedule", lambda _settings, keep, model_id=None: calls.append(keep))
+    assert client.post("/chat/warm", json={"model_id": "m", "tab_id": "tab-a"}).status_code == 202
+    assert client.post("/chat/warm", json={"model_id": "m", "tab_id": "tab-b"}).status_code == 202
+    held = client.post("/chat/cool", json={"tab_id": "tab-a"})
+    assert held.status_code == 202 and held.json()["status"] == "held"
+    assert calls == [chat_llm.HOLD_S, chat_llm.HOLD_S]
+    cooled = client.post("/chat/cool", json={"tab_id": "tab-b"})
+    assert cooled.json()["status"] == "cooling"
+    assert calls == [chat_llm.HOLD_S, chat_llm.HOLD_S, 0]
+    chat_llm._tabs.clear()
+
+
+def test_a_stale_tab_does_not_keep_the_model(client, monkeypatch):
+    import time
+
+    from app.services import chat_llm
+
+    chat_llm._tabs.clear()
+    calls: list[int] = []
+    monkeypatch.setattr(chat_llm, "schedule", lambda _settings, keep, model_id=None: calls.append(keep))
+    assert client.post("/chat/warm", json={"model_id": "m", "tab_id": "live"}).status_code == 202
+    chat_llm._tabs["ghost"] = time.monotonic() - chat_llm.TAB_STALE_S - 1
+    cooled = client.post("/chat/cool", json={"tab_id": "live"})
+    assert cooled.json()["status"] == "cooling"
+    assert calls == [chat_llm.HOLD_S, 0]
+    assert "ghost" not in chat_llm._tabs
+    chat_llm._tabs.clear()
+
+
 def test_hold_loads_without_a_prompt_and_chat_keeps_the_same_window(settings):
     import json
 

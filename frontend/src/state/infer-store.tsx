@@ -535,7 +535,8 @@ function ModelDataProvider({ children }: { children: ReactNode }) {
 
   // The chat model stays loaded while a building is open, and the first ping
   // reads the short tool list so a question can reuse that work.
-  // Closing the building unloads it. A refresh unloads too; the next open loads again.
+  // Each page load has its own tab id. Closing this page drops only that id.
+  // The model unloads when the last tab is gone.
   const openModelRef = useRef(backendModelId);
   useEffect(() => {
     const previous = openModelRef.current;

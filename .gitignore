@@ -52,3 +52,8 @@ _fe_assets_backup/
 /docs/*
 !/docs/INFER-handover.docx
 /openspec/
+
+# Local probe scripts and screenshots stay off commits.
+**/_tmp_*
+**/tmp_*
+backend/scripts/
