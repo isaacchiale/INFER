@@ -4,13 +4,13 @@
 
 On-prem internship proof-of-concept (August to December 2026). Opens an IFC or IndoorGML building file and lets you route through it, close doors, see where people would bunch up, and ask questions about the rooms. The source file is never changed.
 
-[![Python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](backend)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.128-009688?logo=fastapi&logoColor=white)](backend)
-[![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](frontend)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?logo=typescript&logoColor=white)](frontend)
-[![Three.js](https://img.shields.io/badge/Three.js-0.185-000000?logo=three.js&logoColor=white)](frontend)
-[![Status](https://img.shields.io/badge/status-handover%20POC-blue)](docs/INFER-handover.docx)
-[![License](https://img.shields.io/badge/license-internal%20%2F%20proprietary-lightgrey)](#license--distribution)
+![Python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.128-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?logo=typescript&logoColor=white)
+![Three.js](https://img.shields.io/badge/Three.js-0.185-000000?logo=three.js&logoColor=white)
+![Status](https://img.shields.io/badge/status-handover%20POC-blue)
+![License](https://img.shields.io/badge/license-internal%20%2F%20proprietary-lightgrey)
 
 ---
 
@@ -36,7 +36,9 @@ The line to build on is `master` on this repository.
 
 ## Getting started
 
-Requires **Python 3.11+** and **Node 20+**. Full setup, including Ollama, is in the handover (B3). Short form:
+Requires **Python 3.11+** and **Node 20+**. Run each block in its own terminal, from the repo root. The handover (B3) has the same commands plus the setting defaults.
+
+### Backend
 
 ```powershell
 cd backend
@@ -47,13 +49,26 @@ copy .env.example .env
 uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
+Health: `http://127.0.0.1:8000/health`.
+
+### Frontend
+
 ```powershell
 cd frontend
 npm install
 npm run dev
 ```
 
-Open the address the frontend terminal prints (often `http://127.0.0.1:5173`). Health: `http://127.0.0.1:8000/health`.
+Open the address the frontend terminal prints (often `http://127.0.0.1:5173`). If that port is taken, the frontend picks the next free one.
+
+### Chatbot
+
+The chatbot uses a local Ollama model. That model stays on this PC and does not call the internet. If it is not running, some questions may still get an answer from the stored building data. Run these where Ollama is installed (on this PC, `C:\tools\ollama`). The pull downloads the model once. Leave `serve` running in that window.
+
+```powershell
+C:\tools\ollama\ollama.exe pull qwen2.5:7b-instruct
+C:\tools\ollama\ollama.exe serve
+```
 
 ## Repository map
 
